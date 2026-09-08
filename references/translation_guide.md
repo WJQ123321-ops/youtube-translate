@@ -1,6 +1,6 @@
 # AI 翻译指南 — SRT 字幕翻译规范
 
-本指南供 Agent 执行「英文 SRT → 中文 SRT + 双语 SRT」翻译步骤时参考。
+本指南供 Agent 执行「源语言 SRT → 中文 SRT + 双语 SRT」翻译步骤时参考。
 
 ---
 
@@ -94,7 +94,7 @@ Today we'll talk about machine learning.
 可以使用脚本自动合并：
 
 ```bash
-python "$SKILL_PATH/scripts/srt_utils.py" bilingual en.srt zh.srt bilingual.srt
+python "$SKILL_PATH/scripts/srt_utils.py" bilingual en.srt zh.srt bilingual.srt --strict --time-threshold 0.1
 ```
 
 或直接在生成中文 SRT 时，同时生成双语 SRT（推荐，更高效）。
@@ -130,3 +130,5 @@ and they learn from examples.
 ```
 
 **注意：** 原文是多行文本，翻译后也保持多行，每行长度适中。
+
+源语言不是英语时使用实际语言文件名。源字幕已为中文时，译文使用不同文件名，禁止覆盖源字幕。合并警告表示时间轴或一对一匹配异常，修正后再烧录。

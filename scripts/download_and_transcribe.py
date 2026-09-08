@@ -1,37 +1,8 @@
 #!/usr/bin/env python3
-"""Download a YouTube video, extract audio, and transcribe with faster-whisper.
+"""Download YouTube, extract audio and transcribe source SRT.
 
-Pipeline:
-  1. yt-dlp   → download best MP4 (H.264 video + m4a audio merged)
-  2. ffmpeg   → extract 16 kHz mono WAV
-  3. faster-whisper → transcribe → English SRT
-
-Key features:
-  - Auto-detects system proxy on Windows (registry Internet Settings)
-  - Ensures deno is on PATH for YouTube PO Token generation (avoids HTTP 403)
-  - Prefers H.264 (avc1) formats over AV1 (av01) for better CDN compatibility
-  - Passes proxy to Python/HuggingFace for Whisper model download
-  - Cleans up stale .part files before downloading
-
-Usage:
-  python download_and_transcribe.py <youtube_url> [output_dir] [options]
-
-Options:
-  --model SIZE         whisper model: tiny|base|small|medium|large-v3  (default: base)
-  --language LANG      source language code, e.g. en, zh, ja  (default: en)
-  --device DEVICE      cpu | cuda | auto  (default: auto)
-  --quality QUALITY    video quality: best|1080p|720p|480p  (default: best)
-  --proxy URL          HTTP/SOCKS proxy (auto-detected if omitted)
-  --deno-path PATH     path to deno executable (auto-detected if omitted)
-
-Output files (in output_dir):
-  video.mp4     — downloaded video
-  audio.wav     — extracted audio
-  <lang>.srt    — source-language subtitles, named by the source language
-                  (en.srt for --language en, the detected code for auto)
-  metadata.json — { url, title, duration, language, model, files }
-
-The script prints a JSON summary at the end so the agent can parse it.
+Uses isolated staging, explicit authentication options and redacted live logs.
+Deno is the recommended EJS runtime, not a PO Token generator.
 """
 
 from __future__ import annotations
@@ -43,6 +14,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import redirect_stdout, redirect_stderr
+from urllib.parse import urlsplit
+from runtime_utils import Redactor, RedactedWriter, run_logged, publish, reject_existing
 from pathlib import Path
 
 # Fix Windows console encoding so ✓/✗/⚠/→/— don't crash on GBK terminals.
@@ -166,121 +141,108 @@ def set_proxy_env(proxy: str | None):
 
 # ── helpers ────────────────────────────────────────────────────────
 
-def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    """Run a command, raise on failure."""
-    print(f"  $ {' '.join(str(c) for c in cmd)}", file=sys.stderr)
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
-    if r.returncode != 0:
-        print(f"  STDOUT: {r.stdout[:2000]}", file=sys.stderr)
-        print(f"  STDERR: {r.stderr[:2000]}", file=sys.stderr)
-        raise RuntimeError(f"Command failed (exit {r.returncode}): {cmd[0]}")
-    return r
+def _run(cmd: list[str], **kw):
+    run_logged(cmd, **kw)
 
 
 def _check_tool(name: str) -> str:
-    """Return the path to a CLI tool, or exit with a helpful message."""
     path = shutil.which(name)
     if not path:
-        print(f"ERROR: '{name}' not found in PATH.", file=sys.stderr)
-        print(f"  Install it and retry:", file=sys.stderr)
-        if name == 'yt-dlp':
-            print(f"    pip install yt-dlp", file=sys.stderr)
-            print(f"    Or download nightly: https://github.com/yt-dlp/yt-dlp-nightly-builds/releases", file=sys.stderr)
-        elif name == 'ffmpeg':
-            print(f"    https://ffmpeg.org/download.html", file=sys.stderr)
-        elif name == 'deno':
-            print(f"    winget install DenoLand.Deno", file=sys.stderr)
-            print(f"    Or download from https://github.com/denoland/deno/releases", file=sys.stderr)
-        sys.exit(1)
+        hint = 'pip install -U "yt-dlp[default]"' if name == 'yt-dlp' else 'Install ffmpeg and add it to PATH'
+        raise RuntimeError(f'{name} not found. {hint}')
     return path
 
 
 def _check_python_pkg(pkg: str, pip_name: str | None = None):
-    """Check if a Python package is importable; exit with hint if not."""
     try:
         __import__(pkg)
-    except ImportError:
-        pip_name = pip_name or pkg
-        print(f"ERROR: Python package '{pkg}' not found.", file=sys.stderr)
-        print(f"  Install it:  pip install {pip_name}", file=sys.stderr)
-        sys.exit(1)
+    except ImportError as exc:
+        raise RuntimeError(f'Install Python dependency: pip install {pip_name or pkg}') from exc
 
 
 # ── step 1: download ───────────────────────────────────────────────
 
 # Format selectors that prefer H.264 (avc1) over AV1 (av01).
-# AV1 streams are more likely to be throttled/403'd by YouTube CDNs.
+# H.264 is preferred for playback compatibility, not as a bypass for HTTP 403.
 # Audio: prefer MP4 (mp4a) audio tracks for best compatibility.
 # Note: we do NOT select a specific language track; yt-dlp picks the
-# default/best audio track. Final /best fallback ensures we can still
-# download even if no avc1/mp4a format is available (may fall back to AV1).
-_QUALITY_FORMATS = {
-    'best':   'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1]/best[ext=mp4]/best',
-    '1080p':  'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=1080][vcodec^=avc1]/best[height<=1080][ext=mp4]/best[height<=1080]',
-    '720p':   'bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=720][vcodec^=avc1]/best[height<=720][ext=mp4]/best[height<=720]',
-    '480p':   'bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=480][vcodec^=avc1]/best[height<=480][ext=mp4]/best[height<=480]',
-}
+# default/best audio track. Fallbacks retain both separate and combined formats.
+def quality_format(quality):
+    limit = '' if quality == 'best' else f'[height<={quality[:-1]}]'
+    # Prefer H.264/AAC but retain separate best-video/audio alternatives.
+    return (f'bestvideo{limit}[vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+            f'bestvideo{limit}+bestaudio/best{limit}')
 
 
-def download_video(
-    url: str,
-    out_dir: Path,
-    quality: str = 'best',
-    proxy: str | None = None,
-) -> tuple[Path, str, str]:
-    """Download video with yt-dlp. Returns (video_path, title, duration_str)."""
-    ytdlp = _check_tool('yt-dlp')
+_QUALITY_FORMATS = {quality: quality_format(quality) for quality in ('best', '1080p', '720p', '480p')}
 
-    fmt = _QUALITY_FORMATS.get(quality, _QUALITY_FORMATS['best'])
-    out_template = str(out_dir / 'video.%(ext)s')
 
-    # Clean up stale .part files from previous failed attempts
-    for part in out_dir.glob('*.part'):
-        print(f"  Cleaning stale file: {part.name}", file=sys.stderr)
-        part.unlink(missing_ok=True)
+def build_download_command(url, out_dir, quality='best', proxy=None,
+                           cookies=None, cookies_from_browser=None,
+                           extractor_args=None, js_runtime=None, js_runtime_path=None):
+    if cookies and cookies_from_browser:
+        raise ValueError('--cookies and --cookies-from-browser are mutually exclusive')
+    cmd = [_check_tool('yt-dlp'), '--ignore-config', '--no-playlist',
+           '--newline', '--progress', '--no-simulate',
+           '--merge-output-format', 'mp4', '--remux-video', 'mp4',
+           '-f', _QUALITY_FORMATS[quality], '-o', str(out_dir / 'video.%(ext)s'),
+           '--write-info-json', '--retries', '2', '--fragment-retries', '2',
+           '--socket-timeout', '30']
+    for flag, value in (('--proxy', proxy), ('--cookies', cookies),
+                        ('--cookies-from-browser', cookies_from_browser),
+                        ('--extractor-args', extractor_args)):
+        if value:
+            cmd.extend([flag, str(value)])
+    if js_runtime_path and not js_runtime:
+        raise ValueError('--js-runtime-path requires --js-runtime')
+    if js_runtime:
+        runtime = js_runtime + (':' + str(js_runtime_path) if js_runtime_path else '')
+        cmd.extend(['--no-js-runtimes', '--js-runtimes', runtime])
+    cmd.extend(['--', url])
+    return cmd
 
-    cmd = [
-        ytdlp,
-        '--no-playlist',
-        '--no-warnings',
-        '--merge-output-format', 'mp4',
-        '-f', fmt,
-        '-o', out_template,
-        '--retries', '10',
-        '--fragment-retries', '10',
-        '--socket-timeout', '30',
-        '--print', '%(title)s',
-        '--print', '%(duration)s',
-        # --print implies --simulate (download is skipped); force real download
-        '--no-simulate',
-    ]
+
+def classify_download_error(message):
+    lower = message.lower().replace('’', "'")
+    suggestions = []
+    if 'not a bot' in lower or 'sign in to confirm' in lower:
+        suggestions.append('YouTube requires authentication. Only with explicit user authorization, retry using --cookies FILE or --cookies-from-browser BROWSER; never read browser cookies automatically.')
+    if '403' in lower:
+        suggestions.append('HTTP 403 can have several causes: update yt-dlp, check network/proxy and review the accompanying authentication, EJS or PO Token diagnostics.')
+    if any(x in lower for x in ('po token', 'po_token', 'po-token')):
+        suggestions.append('Review the official PO Token Guide. Deno does not generate PO Tokens by itself. Explain any third-party provider and let the user decide before installing it; --extractor-args accepts authorized configuration.')
+    if any(x in lower for x in ('javascript', 'js runtime', 'ejs', 'challenge', 'nsig')):
+        suggestions.append('Install/update with pip install -U "yt-dlp[default]" and configure a supported EJS runtime: Deno (recommended), Node or QuickJS via --js-runtime [--js-runtime-path PATH].')
+    return suggestions or ['Check the retained yt-dlp diagnostic and network access; update with pip install -U "yt-dlp[default]". No automatic authentication or unbounded retry is performed.']
+
+
+def download_video(url, out_dir, quality='best', proxy=None, *, overwrite=False,
+                   cookies=None, cookies_from_browser=None, extractor_args=None,
+                   js_runtime=None, js_runtime_path=None):
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / 'video.mp4'
+    reject_existing([target], overwrite)
+    redact = Redactor(proxy, cookies, cookies_from_browser, extractor_args)
+    print('[1/3] Downloading video (bounded retries)...', file=sys.stderr, flush=True)
     if proxy:
-        cmd += ['--proxy', proxy]
-    cmd.append(url)
-
-    print("\n[1/3] Downloading video...", file=sys.stderr)
-    if proxy:
-        print(f"  Using proxy: {proxy}", file=sys.stderr)
-    r = _run(cmd)
-
-    lines = r.stdout.strip().split('\n')
-
-    video_path = out_dir / 'video.mp4'
-    if not video_path.exists():
-        mp4s = list(out_dir.glob('video.*'))
-        if mp4s:
-            video_path = mp4s[0]
-        else:
-            raise RuntimeError("Video file not found after download")
-
-    title = lines[0] if lines else 'Unknown'
-    duration_str = lines[1] if len(lines) > 1 else '0'
-
-    size_mb = video_path.stat().st_size / 1024 / 1024
-    print(f"  ✓ Video: {video_path.name}  ({size_mb:.1f} MB)", file=sys.stderr)
-    print(f"  ✓ Title: {title}", file=sys.stderr)
-
-    return video_path, title, duration_str
+        print('Proxy: [provided; credentials hidden]', file=sys.stderr)
+    if cookies or cookies_from_browser:
+        print('Authentication: [provided]', file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix='.download-', dir=out_dir) as tmp:
+        staging = Path(tmp)
+        cmd = build_download_command(url, staging, quality, proxy, cookies,
+                                     cookies_from_browser, extractor_args,
+                                     js_runtime, js_runtime_path)
+        run_logged(cmd, redact=redact)
+        video = staging / 'video.mp4'
+        if not video.is_file() or not video.stat().st_size:
+            raise RuntimeError('yt-dlp finished without producing a nonempty video.mp4')
+        info_path = staging / 'video.info.json'
+        info = json.loads(info_path.read_text(encoding='utf-8'))
+        publish(video, target, overwrite)
+        # Never publish raw info JSON: it may contain signed media URLs/tokens.
+        return target, redact(info.get('title', 'Unknown')), str(info.get('duration', 0))
 
 
 # ── step 2: extract audio ──────────────────────────────────────────
@@ -335,7 +297,8 @@ def _warmup_cuda(model) -> None:
     CPU fallback can actually trigger.
     """
     import numpy as np
-    model.transcribe(np.zeros(16000, dtype=np.float32), beam_size=1)
+    segments, _ = model.transcribe(np.zeros(16000, dtype=np.float32), beam_size=1)
+    list(segments)
 
 
 def transcribe(
@@ -362,13 +325,12 @@ def transcribe(
             print(f"  Using CUDA GPU", file=sys.stderr)
         except Exception as e:
             if _is_cuda_init_error(e):
-                print(f"  CUDA unavailable ({e}), falling back to CPU", file=sys.stderr)
+                print("  CUDA unavailable; falling back to CPU", file=sys.stderr)
                 device = 'cpu'
                 compute_type = 'int8'
                 model = WhisperModel(model_size, device='cpu', compute_type=compute_type)
             else:
                 # Not a CUDA init error (wrong model name, download failure, etc.)
-                print(f"  Failed to load model: {e}", file=sys.stderr)
                 raise
     else:
         compute_type = 'int8' if device == 'cpu' else 'default'
@@ -392,6 +354,8 @@ def transcribe(
     # detected one for --language auto — so a Japanese transcription isn't
     # misleadingly called en.srt. (--language en keeps the common en.srt.)
     lang_code = language if language != 'auto' else (info.language or 'unknown')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,30}', lang_code):
+        raise ValueError('Invalid source language code')
     srt_path = out_dir / f'{lang_code}.srt'
 
     # Build SRT
@@ -422,13 +386,13 @@ def main():
         description='Download YouTube video → extract audio → transcribe to SRT',
     )
     ap.add_argument('url', help='YouTube video URL')
-    ap.add_argument('output_dir', nargs='?', default='.',
-                    help='Output directory (default: current dir)')
+    ap.add_argument('output_dir', nargs='?', default='outputs/youtube-translate',
+                    help='Output directory (default: ./outputs/youtube-translate)')
     ap.add_argument('--model', default='base',
                     help='Whisper model size (default: base)')
     ap.add_argument('--language', default='en',
                     help='Source language code (default: en)')
-    ap.add_argument('--device', default='auto',
+    ap.add_argument('--device', default='auto', choices=['cpu', 'cuda', 'auto'],
                     help='cpu | cuda | auto (default: auto)')
     ap.add_argument('--quality', default='best',
                     choices=['best', '1080p', '720p', '480p'],
@@ -437,62 +401,75 @@ def main():
                     help='HTTP/SOCKS proxy URL (auto-detected from system if omitted)')
     ap.add_argument('--deno-path', default=None,
                     help='Path to deno executable directory or binary (auto-detected if omitted)')
+    auth = ap.add_mutually_exclusive_group()
+    auth.add_argument('--cookies', metavar='FILE', help='Explicitly authorized Netscape cookie file')
+    auth.add_argument('--cookies-from-browser', metavar='BROWSER', help='Only after user authorization; never used by default')
+    ap.add_argument('--extractor-args', metavar='VALUE', help='Explicit yt-dlp extractor configuration; may contain secrets')
+    ap.add_argument('--js-runtime', choices=['deno', 'node', 'quickjs', 'bun'])
+    ap.add_argument('--js-runtime-path', help='Runtime executable or directory')
+    ap.add_argument('--overwrite', action='store_true', help='Replace generated artifacts only after successful processing')
     args = ap.parse_args()
-
-    out_dir = Path(args.output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # add script dir to path for srt_utils import
-    script_dir = Path(__file__).parent.resolve()
-    if str(script_dir) not in sys.path:
-        sys.path.insert(0, str(script_dir))
-
-    # ── Environment setup ──
-    # 1. Proxy: CLI arg > system detection
+    stage = 'setup'
     proxy = args.proxy or detect_system_proxy()
-    if proxy:
-        print(f"  Proxy: {proxy}", file=sys.stderr)
+    redact = Redactor(proxy, args.cookies, args.cookies_from_browser, args.extractor_args)
+    try:
+        host = (urlsplit(args.url).hostname or '').lower()
+        if urlsplit(args.url).scheme not in ('http', 'https') or not (host in ('youtu.be', 'youtube.com') or host.endswith('.youtube.com')):
+            raise ValueError('Provide an HTTP(S) YouTube URL')
+        if args.language != 'auto' and not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,30}', args.language):
+            raise ValueError('Invalid source language code')
+        if args.deno_path:
+            if args.js_runtime or args.js_runtime_path:
+                raise ValueError('--deno-path cannot be combined with --js-runtime or --js-runtime-path')
+            args.js_runtime, args.js_runtime_path = 'deno', args.deno_path
+        if args.js_runtime_path and not args.js_runtime:
+            raise ValueError('--js-runtime-path requires --js-runtime')
+        if args.cookies and not Path(args.cookies).is_file():
+            raise ValueError('The provided cookie file does not exist')
+        out_dir = Path(args.output_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        existing = [out_dir / name for name in ('video.mp4', 'audio.wav', 'metadata.json')]
+        existing += list(out_dir.glob('*.srt')) if args.language == 'auto' else [out_dir / f'{args.language}.srt']
+        reject_existing(existing, args.overwrite)
         set_proxy_env(proxy)
-
-    # 2. Deno: required by yt-dlp for YouTube PO Token (avoids HTTP 403)
-    deno_ver = ensure_deno_on_path(args.deno_path)
-    if deno_ver:
-        print(f"  Deno: {deno_ver}", file=sys.stderr)
-    else:
-        print("  WARNING: deno not found. YouTube downloads may fail with HTTP 403.", file=sys.stderr)
-        print("  Install deno: winget install DenoLand.Deno", file=sys.stderr)
-
-    # Step 1: download
-    video_path, title, duration_str = download_video(args.url, out_dir, args.quality, proxy)
-
-    # Step 2: extract audio
-    audio_path = extract_audio(video_path, out_dir)
-
-    # Step 3: transcribe
-    srt_path, detected_lang = transcribe(
-        audio_path, out_dir,
-        model_size=args.model,
-        language=args.language,
-        device=args.device,
-    )
-
-    # Summary JSON (printed to stdout for the agent to parse)
-    summary = {
-        'status': 'ok',
-        'url': args.url,
-        'title': title,
-        'duration': duration_str,
-        'detected_language': detected_lang,
-        'model': args.model,
-        'files': {
-            'video': str(video_path),
-            'audio': str(audio_path),
-            'srt_source': str(srt_path),
-        },
-        'output_dir': str(out_dir),
-    }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+        with tempfile.TemporaryDirectory(prefix='.pipeline-', dir=out_dir) as tmp:
+            staging = Path(tmp)
+            stage = 'download'
+            video_path, title, duration = download_video(
+                args.url, staging, args.quality, proxy, cookies=args.cookies,
+                cookies_from_browser=args.cookies_from_browser, extractor_args=args.extractor_args,
+                js_runtime=args.js_runtime, js_runtime_path=args.js_runtime_path)
+            stage = 'extract_audio'
+            audio_path = extract_audio(video_path, staging)
+            stage = 'transcribe'
+            # Third-party Python progress must not corrupt the final JSON.
+            logs = RedactedWriter(sys.stderr, redact)
+            try:
+                with redirect_stdout(logs), redirect_stderr(logs):
+                    srt_path, language = transcribe(audio_path, staging, args.model, args.language, args.device)
+            finally:
+                logs.finish()
+            stage = 'publish'
+            files = {'video': str(out_dir / video_path.name), 'audio': str(out_dir / audio_path.name),
+                     'srt_source': str(out_dir / srt_path.name), 'metadata': str(out_dir / 'metadata.json')}
+            summary = {'status': 'ok', 'url': args.url, 'title': title, 'duration': duration,
+                       'detected_language': language, 'model': args.model,
+                       'files': files, 'output_dir': str(out_dir)}
+            metadata = staging / 'metadata.json'
+            metadata.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+            artifacts = [video_path, audio_path, srt_path, metadata]
+            reject_existing([out_dir / p.name for p in artifacts], args.overwrite)
+            for path in artifacts:
+                publish(path, out_dir / path.name, args.overwrite)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        message = redact(str(exc))
+        suggestions = classify_download_error(message) if stage == 'download' else ['Correct the reported issue and retry. Existing outputs require --overwrite.']
+        print(json.dumps({'status': 'error', 'stage': stage, 'message': message,
+                          'suggestions': suggestions}, ensure_ascii=False))
+        return 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

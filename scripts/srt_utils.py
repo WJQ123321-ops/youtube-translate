@@ -8,11 +8,14 @@ agent directly when creating translated / bilingual SRT files.
 
 from __future__ import annotations
 
+import argparse
+import json
+import warnings
 import locale
 import math
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Optional
 
@@ -196,7 +199,9 @@ def parse_srt_file(path: str | Path) -> List[Segment]:
             continue
 
     if content is None:
-        content = raw.decode('utf-8', errors='replace')
+        raise ValueError('Cannot decode SRT: use UTF-8 or UTF-16 with BOM')
+    if '\x00' in content:
+        raise ValueError('UTF-16 without BOM is unsupported; add a BOM or convert to UTF-8')
 
     return parse_srt(content)
 
@@ -228,87 +233,96 @@ def write_srt(segments: List[Segment], path: str | Path) -> Path:
 
 # ── bilingual merge ────────────────────────────────────────────────
 
-def merge_bilingual(
-    primary: List[Segment],
-    secondary: List[Segment],
-    time_threshold: float = 2.0,
-) -> List[Segment]:
-    """Merge two SRT segment lists into a bilingual SRT.
+def merge_bilingual(primary: List[Segment], secondary: List[Segment],
+                    time_threshold: float = 2.0, strict: bool = False) -> List[Segment]:
+    """One-to-one matching by BOTH endpoints, even when counts are equal.
 
-    Uses primary segments' timestamps. Secondary text is attached to
-    the matching segment by index (when counts match) or by closest
-    start time within time_threshold (when counts differ).
-
-    If secondary is empty, returns primary unchanged.
+    Closest endpoint distance wins. Ambiguity/reuse/unmatched entries warn,
+    or fail in strict mode. Inputs are not mutated.
     """
-    if not secondary:
-        return primary
-
-    if len(secondary) == len(primary):
-        for p, s in zip(primary, secondary):
-            p.secondary = s.text
-        return primary
-
-    # fallback: match by closest start time within threshold.
-    # Track matched secondaries so one entry is never reused by two primaries.
-    used: set = set()
+    if not math.isfinite(time_threshold) or time_threshold < 0:
+        raise ValueError('time_threshold must be finite and nonnegative')
+    issues, used, result = [], set(), []
+    if len(primary) != len(secondary):
+        issues.append(f'Entry counts differ: {len(primary)} vs {len(secondary)}')
     for p in primary:
-        best_idx = -1
-        best_diff = float('inf')
-        for i, s in enumerate(secondary):
-            if i in used:
-                continue
-            diff = abs(s.start - p.start)
-            if diff < best_diff:
-                best_diff = diff
-                best_idx = i
-        if best_idx >= 0 and best_diff <= time_threshold:
-            p.secondary = secondary[best_idx].text
-            used.add(best_idx)
-    return primary
+        candidates = sorted((max(abs(p.start-s.start), abs(p.end-s.end)), i)
+                            for i, s in enumerate(secondary))
+        eligible = [(diff, i) for diff, i in candidates if diff <= time_threshold]
+        if eligible and eligible[0][1] in used:
+            issues.append(f'Duplicate match requested for primary {p.index}')
+        available = [(diff, i) for diff, i in eligible if i not in used]
+        selected = None
+        if available:
+            distance, selected = available[0]
+            if len(available) > 1 and abs(available[1][0] - distance) < 0.001:
+                issues.append(f'Ambiguous/duplicate timestamps for primary {p.index}')
+            used.add(selected)
+        else:
+            issues.append(f'Unmatched primary {p.index}; missing, reused or endpoint difference exceeds {time_threshold}s')
+        result.append(replace(p, secondary=secondary[selected].text if selected is not None else None))
+    if len(used) != len(secondary):
+        issues.append(f'{len(secondary) - len(used)} unmatched secondary entries')
+    if issues:
+        message = '; '.join(issues)
+        if strict:
+            raise ValueError(message)
+        warnings.warn(message, UserWarning, stacklevel=2)
+    return result
 
 
 def create_bilingual_srt(
     primary_path: str | Path,
     secondary_path: str | Path,
     output_path: str | Path,
+    time_threshold: float = 2.0,
+    strict: bool = False,
 ) -> Path:
     """Create a bilingual SRT from two SRT files."""
     primary = parse_srt_file(primary_path)
     secondary = parse_srt_file(secondary_path)
-    merged = merge_bilingual(primary, secondary)
+    merged = merge_bilingual(primary, secondary, time_threshold, strict)
     return write_srt(merged, output_path)
 
 
 # ── CLI ────────────────────────────────────────────────────────────
 
 def _cli():
-    if len(sys.argv) < 2:
-        print("Usage:")
-        print("  srt_utils.py parse    <file.srt>          # print parsed segments")
-        print("  srt_utils.py bilingual <en.srt> <zh.srt> <out.srt>")
-        sys.exit(1)
-
-    cmd = sys.argv[1]
-
-    if cmd == 'parse':
-        segs = parse_srt_file(sys.argv[2])
-        for s in segs:
-            print(f"[{s.index}] {s.start_ts} --> {s.end_ts}")
-            print(f"    {s.text}")
-            print()
-
-    elif cmd == 'bilingual':
-        if len(sys.argv) < 5:
-            print("Usage: srt_utils.py bilingual <en.srt> <zh.srt> <out.srt>")
-            sys.exit(1)
-        out = create_bilingual_srt(sys.argv[2], sys.argv[3], sys.argv[4])
-        print(f"OK  bilingual SRT written: {out}")
-
-    else:
-        print(f"Unknown command: {cmd}")
-        sys.exit(1)
+    ap = argparse.ArgumentParser(description='Parse and merge SRT (UTF-8 or BOM-marked UTF-16)')
+    commands = ap.add_subparsers(dest='command', required=True)
+    parse = commands.add_parser('parse', help='Print parsed entries')
+    parse.add_argument('file')
+    bilingual = commands.add_parser('bilingual', help='Merge by one-to-one timestamp correspondence')
+    bilingual.add_argument('primary')
+    bilingual.add_argument('secondary')
+    bilingual.add_argument('output')
+    bilingual.add_argument('--strict', action='store_true', help='Fail on unmatched or ambiguous entries')
+    bilingual.add_argument('--time-threshold', type=float, default=2.0, help='Maximum difference for BOTH endpoints in seconds (default: 2)')
+    bilingual.add_argument('--overwrite', action='store_true')
+    args = ap.parse_args()
+    try:
+        if args.command == 'parse':
+            for s in parse_srt_file(args.file):
+                print(f'[{s.index}] {s.start_ts} --> {s.end_ts}\n    {s.text}\n')
+        else:
+            from runtime_utils import publish, reject_existing
+            import tempfile
+            output = Path(args.output).resolve()
+            for source in (args.primary, args.secondary):
+                if Path(source).resolve() == output or (output.exists() and Path(source).samefile(output)):
+                    raise ValueError('Output must not replace an input SRT')
+            reject_existing([output], args.overwrite)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.srt-', dir=output.parent) as tmp:
+                staged = Path(tmp) / 'merged.srt'
+                create_bilingual_srt(args.primary, args.secondary, staged, args.time_threshold, args.strict)
+                publish(staged, output, args.overwrite)
+            print(json.dumps({'status': 'ok', 'output': str(output)}, ensure_ascii=False))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':
-    _cli()
+    sys.exit(_cli())

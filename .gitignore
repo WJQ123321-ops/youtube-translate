@@ -33,3 +33,5 @@ Thumbs.db
 
 # Whisper model cache (optional, can be large)
 # models/
+
+outputs/

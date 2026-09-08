@@ -41,6 +41,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from runtime_utils import run_logged, publish, reject_existing
 from pathlib import Path
 
 # Fix Windows console encoding so ✓/✗/⚠/→/— don't crash on GBK terminals.
@@ -54,12 +56,7 @@ if hasattr(sys.stdout, "reconfigure"):
 def _check_tool(name: str) -> str:
     p = shutil.which(name)
     if not p:
-        print(f"ERROR: {name} not found in PATH.", file=sys.stderr)
-        if name == 'ffmpeg':
-            print("  Download from https://ffmpeg.org/download.html", file=sys.stderr)
-        elif name == 'ffprobe':
-            print("  ffprobe usually comes with ffmpeg.", file=sys.stderr)
-        sys.exit(1)
+        raise RuntimeError(f'{name} not found in PATH; install ffmpeg with libass/subtitles support')
     return p
 
 
@@ -186,21 +183,18 @@ def detect_cjk_font() -> str | None:
 
 # ── ffmpeg filter helpers ──────────────────────────────────────────
 
-def _escape_srt_path(path: str) -> str:
-    """Escape a file path for ffmpeg's subtitles filter.
+def _escape_filter_value(value: str) -> str:
+    """Escape twice: option token parsing first, filtergraph parsing second.
 
-    Converts Windows backslashes to forward slashes, then escapes the
-    characters that are special to ffmpeg's filtergraph parser:
-    : ' , ;
+    Returned values must NOT be wrapped in additional single quotes.
+    subprocess arguments bypass the shell, not these two ffmpeg parsers.
     """
-    p = Path(path).resolve()
-    s = str(p).replace('\\', '/')
-    # Order matters: escape backslash-like and colon first, then quotes/commas/semicolons
-    s = s.replace(':', '\\:')
-    s = s.replace("'", "\\'")
-    s = s.replace(',', '\\,')
-    s = s.replace(';', '\\;')
-    return s
+    first = ''.join('\\' + c if c in "\\':" else c for c in value)
+    return ''.join('\\' + c if c in "\\'[],; " else c for c in first)
+
+
+def _escape_srt_path(path: str) -> str:
+    return _escape_filter_value(Path(path).resolve().as_posix())
 
 
 def _build_style(
@@ -262,7 +256,7 @@ def _build_single_filter(
         border_style=border_style,
         line_spacing=line_spacing,
     )
-    return f"subtitles='{escaped}':force_style='{style}'"
+    return f"subtitles=filename={escaped}:force_style={_escape_filter_value(style)}"
 
 
 def _build_dual_filter(
@@ -283,7 +277,7 @@ def _build_dual_filter(
 
     position controls where the pair sits:
       - bottom: Chinese at bottom margin, English above it
-      - top:    Chinese at top margin, English below it
+      - top:    English at top margin, Chinese below it
       - center: falls back to bottom layout (ASS vertical centering does not
                 support per-line vertical offset predictably)
     """
@@ -293,8 +287,8 @@ def _build_dual_filter(
     line_gap = max(6, int(font_size * 1.15))
 
     if position == 'top':
-        zh_margin = margin_v
-        en_margin = margin_v + line_gap
+        en_margin = margin_v
+        zh_margin = margin_v + line_gap
         align_position = 'top'
     elif position == 'center':
         # Center alignment (ASS Alignment=5) ignores MarginV for vertical
@@ -335,8 +329,8 @@ def _build_dual_filter(
     )
 
     return (
-        f"subtitles='{en_escaped}':force_style='{en_style}',"
-        f"subtitles='{zh_escaped}':force_style='{zh_style}'"
+        f"subtitles=filename={en_escaped}:force_style={_escape_filter_value(en_style)},"
+        f"subtitles=filename={zh_escaped}:force_style={_escape_filter_value(zh_style)}"
     )
 
 
@@ -345,7 +339,8 @@ def _build_dual_filter(
 # x264 preset → NVENC p-preset (p1 fastest / p7 best quality)
 _NVENC_PRESET_MAP = {
     'ultrafast': 'p1', 'superfast': 'p2', 'veryfast': 'p3', 'faster': 'p3',
-    'fast': 'p4', 'medium': 'p5', 'slow': 'p6', 'slower': 'p7', 'slowest': 'p7',
+    'fast': 'p4', 'medium': 'p5', 'slow': 'p6', 'slower': 'p7', 'veryslow': 'p7',
+    'slowest': 'p7',  # legacy alias for veryslow
 }
 
 
@@ -360,10 +355,7 @@ def _select_encoder(ffmpeg: str, encoder: str) -> tuple[str, str]:
         return 'libx264', 'libx264 (CPU)'
     if want in ('nvenc', 'h264_nvenc', 'gpu'):
         if not _nvenc_available(ffmpeg):
-            print("ERROR: --encoder nvenc requested, but h264_nvenc is not "
-                  "available (no NVIDIA GPU/driver, or an ffmpeg build "
-                  "without NVENC support).", file=sys.stderr)
-            sys.exit(1)
+            raise RuntimeError('--encoder nvenc requested but h264_nvenc is unavailable; check NVIDIA GPU/driver and ffmpeg build')
         return 'h264_nvenc', 'h264_nvenc (NVIDIA GPU)'
     if _nvenc_available(ffmpeg):
         return 'h264_nvenc', 'h264_nvenc (NVIDIA GPU, auto-detected)'
@@ -387,8 +379,35 @@ def burn_subtitles(
     preset: str = 'medium',
     encoder: str = 'auto',
     style: str = 'outline',
+    overwrite: bool = False,
 ) -> Path:
     """Burn subtitles into video. Returns output path."""
+    video_path, output_path = Path(video_path).resolve(), Path(output_path).resolve()
+    if video_path == output_path or (output_path.exists() and video_path.samefile(output_path)):
+        raise ValueError('Input video and output video must be different paths')
+    if font_size is not None and not 1 <= font_size <= 1000:
+        raise ValueError('--font-size must be between 1 and 1000')
+    if margin_v is not None and not 0 <= margin_v <= 10000:
+        raise ValueError('--margin-v must be between 0 and 10000')
+    if not 0 <= crf <= 51:
+        raise ValueError('--crf (CRF/CQ) must be between 0 and 51')
+    if preset not in _NVENC_PRESET_MAP:
+        raise ValueError('--preset must be one of: ' + ', '.join(_NVENC_PRESET_MAP))
+    if encoder not in ('auto', 'libx264', 'nvenc'):
+        raise ValueError('Invalid --encoder')
+    if style not in ('outline', 'box') or position not in ('bottom', 'top', 'center'):
+        raise ValueError('Invalid --style or --position')
+    if bool(dual_en) != bool(dual_zh) or (dual_en and (srt_path or bilingual)):
+        raise ValueError('Provide either one SRT or --dual EN ZH; modes cannot be combined')
+    for path in [video_path] + ([dual_en, dual_zh] if dual_en else [srt_path]):
+        if path is None or not Path(path).is_file():
+            raise ValueError(f'Input file not found: {path}')
+        if Path(path).resolve() == output_path or (output_path.exists() and Path(path).samefile(output_path)):
+            raise ValueError('Output must not replace an input file')
+    if font_name and any(c in font_name for c in ',\r\n'):
+        raise ValueError('--font must be a single font family without commas or newlines')
+    reject_existing([output_path], overwrite)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = _check_tool('ffmpeg')
 
     # Auto-detect CJK font if not specified
@@ -416,8 +435,7 @@ def burn_subtitles(
         srt_label = f"{dual_en.name} + {dual_zh.name}"
     else:
         if srt_path is None:
-            print("ERROR: No subtitle file provided.", file=sys.stderr)
-            sys.exit(1)
+            raise ValueError('No subtitle file provided')
         vf = _build_single_filter(srt_path, font_size, font_name,
                                   position, margin_v, bilingual, border_style)
         srt_label = srt_path.name
@@ -425,7 +443,7 @@ def burn_subtitles(
     codec, enc_label = _select_encoder(ffmpeg, encoder)
     print(f"  Encoder: {enc_label}", file=sys.stderr)
 
-    cmd = [ffmpeg, '-y', '-i', str(video_path), '-vf', vf]
+    cmd = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'warning', '-stats', '-n', '-i', str(video_path), '-vf', vf]
     if codec == 'h264_nvenc':
         # NVENC has no CRF; -rc vbr + -cq + -b:v 0 is its constant-quality
         # equivalent. x264 preset names map onto NVENC p1-p7.
@@ -433,8 +451,8 @@ def burn_subtitles(
         cmd += ['-c:v', codec, '-preset', nv_preset,
                 '-rc', 'vbr', '-cq', str(crf), '-b:v', '0']
     else:
-        cmd += ['-c:v', codec, '-crf', str(crf), '-preset', preset]
-    cmd += ['-c:a', 'copy', '-movflags', '+faststart', str(output_path)]
+        cmd += ['-c:v', codec, '-crf', str(crf), '-preset', 'veryslow' if preset == 'slowest' else preset]
+    cmd += ['-c:a', 'copy', '-movflags', '+faststart']
 
     print(f"\nBurning subtitles into video...", file=sys.stderr)
     print(f"  Video:   {video_path.name}", file=sys.stderr)
@@ -445,11 +463,10 @@ def burn_subtitles(
     elif bilingual:
         print(f"  Mode:    bilingual (two-line)", file=sys.stderr)
 
-    r = subprocess.run(cmd, text=True)
-
-    if r.returncode != 0:
-        print(f"\nERROR: ffmpeg failed (exit {r.returncode})", file=sys.stderr)
-        sys.exit(1)
+    with tempfile.TemporaryDirectory(prefix='.burn-', dir=output_path.parent) as tmp:
+        staged = Path(tmp) / ('render' + (output_path.suffix or '.mp4'))
+        run_logged(cmd + [str(staged)])
+        publish(staged, output_path, overwrite)
 
     size_mb = output_path.stat().st_size / 1024 / 1024
     print(f"\n✓ Done! Output: {output_path}  ({size_mb:.1f} MB)", file=sys.stderr)
@@ -463,7 +480,7 @@ def main():
     ap.add_argument('video', help='Input video file')
     ap.add_argument('srt', nargs='?', default=None,
                     help='SRT subtitle file (not needed with --dual)')
-    ap.add_argument('output', nargs='?', default=None,
+    ap.add_argument('legacy_output', nargs='?', default=None,
                     help='Output video path (default: <name>_subtitled.mp4)')
     ap.add_argument('--font-size', type=int, default=None,
                     help='Subtitle font size (auto-scaled to resolution if omitted)')
@@ -491,12 +508,18 @@ def main():
                     help="Subtitle look: outline (white text with black "
                          "outline + soft shadow, default) or box "
                          "(semi-transparent boxes, old style)")
+    ap.add_argument('-o', '--output', help='Explicit output path (required for custom output with --dual)')
+    ap.add_argument('--overwrite', action='store_true', help='Replace existing output after successful encoding')
     args = ap.parse_args()
+    if args.dual and (args.srt or args.legacy_output or args.bilingual):
+        ap.error('--dual cannot be combined with positional SRT/output or --bilingual; use -o OUTPUT')
+    if args.output and args.legacy_output:
+        ap.error('Output specified twice; choose either the legacy positional output or -o')
+    args.output = args.output or args.legacy_output
 
     video_path = Path(args.video).resolve()
     if not video_path.exists():
-        print(f"ERROR: Video not found: {video_path}", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError(f'Video not found: {video_path}')
 
     srt_path = None
     dual_en = dual_zh = None
@@ -506,16 +529,13 @@ def main():
         dual_zh = Path(args.dual[1]).resolve()
         for p, label in [(dual_en, 'English SRT'), (dual_zh, 'Chinese SRT')]:
             if not p.exists():
-                print(f"ERROR: {label} not found: {p}", file=sys.stderr)
-                sys.exit(1)
+                raise ValueError(f'{label} not found: {p}')
     else:
         if not args.srt:
-            print("ERROR: Provide an SRT file, or use --dual EN ZH.", file=sys.stderr)
-            sys.exit(1)
+            raise ValueError('Provide an SRT file, or use --dual EN ZH')
         srt_path = Path(args.srt).resolve()
         if not srt_path.exists():
-            print(f"ERROR: SRT not found: {srt_path}", file=sys.stderr)
-            sys.exit(1)
+            raise ValueError(f'SRT not found: {srt_path}')
 
     if args.output:
         output_path = Path(args.output).resolve()
@@ -529,7 +549,7 @@ def main():
             suffix = '_subtitled'
         output_path = video_path.parent / f"{stem}{suffix}.mp4"
 
-    burn_subtitles(
+    result = burn_subtitles(
         video_path=video_path,
         srt_path=srt_path,
         output_path=output_path,
@@ -544,8 +564,14 @@ def main():
         preset=args.preset,
         encoder=args.encoder,
         style=args.style,
+        overwrite=args.overwrite,
     )
+    print(json.dumps({'status': 'ok', 'output': str(result)}, ensure_ascii=False))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(json.dumps({'status': 'error', 'stage': 'burn', 'message': str(exc)}, ensure_ascii=False))
+        sys.exit(1)

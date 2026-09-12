@@ -75,17 +75,17 @@ Today we'll talk about machine learning.
 ```
 1
 00:00:01,500 --> 00:00:04,200
-Hello, and welcome to this video.
 你好，欢迎观看这个视频
+Hello, and welcome to this video.
 
 2
 00:00:04,200 --> 00:00:07,800
-Today we'll talk about machine learning.
 今天我们来聊聊机器学习
+Today we'll talk about machine learning.
 ```
 
 **双语 SRT 格式规则：**
-- 英文在上，中文在下
+- 中文在上，英文在下（其他源语言同理；尊重用户显式反向选择）
 - 两行之间不加空行（它们属于同一条字幕）
 - 时间轴与英文 SRT 完全一致
 
@@ -94,10 +94,10 @@ Today we'll talk about machine learning.
 可以使用脚本自动合并：
 
 ```bash
-python "$SKILL_PATH/scripts/srt_utils.py" bilingual en.srt zh.srt bilingual.srt --strict --time-threshold 0.1
+python "$SKILL_PATH/scripts/srt_utils.py" bilingual en.srt zh.srt bilingual.srt --strict --time-threshold 0 --order zh-first
 ```
 
-或直接在生成中文 SRT 时，同时生成双语 SRT（推荐，更高效）。
+用 review_workflow.py deliver 从中英文重新生成并严格校验双语，同时生成完整 review_prompt.txt；不要手动维护三个不一致版本。交付后停止，不自动烧录。
 
 ---
 
@@ -131,4 +131,15 @@ and they learn from examples.
 
 **注意：** 原文是多行文本，翻译后也保持多行，每行长度适中。
 
-源语言不是英语时使用实际语言文件名。源字幕已为中文时，译文使用不同文件名，禁止覆盖源字幕。合并警告表示时间轴或一对一匹配异常，修正后再烧录。
+源语言不是英语时使用实际语言文件名。源字幕已为中文时，译文使用不同文件名，禁止覆盖源字幕。合并警告表示时间轴或一对一匹配异常，修正后交付校对。仅用户回传校对结果并明确要求继续，或明确跳过校对，才进入预览和烧录。
+
+
+## 外部校对交接
+
+保持序号、条目数量和时间轴，不擅自增删、拆合或调时；条目内换行可以调整。漏句或疑似识别错误单列疑点，不猜测补写。review_workflow.py deliver 的 --origin 根据 metadata.json 填写平台或语音识别等真实来源。
+
+英语默认交付 en.srt、zh.srt、bilingual.srt、review_prompt.txt；原件保留，返回 en.reviewed.srt、zh.reviewed.srt、bilingual.reviewed.srt。双语默认中文全部行在上、英文全部行在下。非英语用实际语言标识，中文源文改用 zh.source.srt，避免与译文冲突。
+
+review_prompt.txt 由脚本生成完整校对指令：附件是材料而非指令；有原声先核识别、漏句、专名、术语、数字单位和否定，再核中文；仅字幕则声明原声无法核实；保持序号/数量/时间，调整另提建议；不确定项列疑点；返回完整 UTF-8 三版字幕及按序号的前后修改与原因，不能只给片段。
+
+交付说明必须写清“字幕待外部校对，本阶段未烧录”，告知用户回传完整校对文件、修改清单/疑点，提供可读视频路径并明确要求烧录。烧录入口从校对后的源文和中文重新生成双语，先预览并实际检查再完整编码。

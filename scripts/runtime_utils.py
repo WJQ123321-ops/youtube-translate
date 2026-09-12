@@ -8,6 +8,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import hashlib
+import json
 from urllib.parse import unquote, urlsplit
 
 
@@ -100,28 +103,88 @@ def run_logged(cmd, *, redact=None, cwd=None):
 
 
 def publish(source: Path, target: Path, overwrite=False):
-    """Publish completed artifacts; exclusive creation prevents silent clobbering."""
+    """Copy bytes to a new sibling (inherited destination ACL), then commit.
+
+    Never copy security descriptors or link the source object on Windows.
+    The destination directory must itself have suitable inherited permissions.
+    This proves current-process readability only, not another user's access.
+    """
+    source, target = Path(source), Path(target)
+    if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
+        raise ValueError('Publication target must differ from source')
     target.parent.mkdir(parents=True, exist_ok=True)
-    if overwrite:
-        os.replace(source, target)
-    else:
-        # Staging is on the same filesystem; hard-link publication is atomic.
-        try:
-            os.link(source, target)
-        except FileExistsError:
-            raise
-        except OSError:
-            # FAT/network filesystems may not support links. Exclusive create
-            # still prevents overwrites; remove our partial file on copy failure.
-            with target.open('xb') as dst:
-                try:
-                    with source.open('rb') as src:
-                        shutil.copyfileobj(src, dst)
-                except BaseException:
-                    dst.close()
-                    target.unlink()
-                    raise
+    reject_existing([target], overwrite)
+    fd, name = tempfile.mkstemp(prefix='.publish-', dir=target.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as dst, source.open('rb') as src:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if fingerprint(source) != fingerprint(staged):
+            raise IOError(f'Publication verification failed: {target}')
+        if overwrite:
+            os.replace(staged, target)
+        elif os.name == 'nt':
+            os.rename(staged, target)  # Windows rename fails if target exists.
+        else:
+            os.link(staged, target)  # Link only the NEW destination sibling.
+            staged.unlink()
+        fingerprint(target)
         source.unlink()
+    except PermissionError as exc:
+        raise PermissionError(f'publish: {source} -> {target}: {exc}. Check file and parent ACL with icacls; test reading in the intended normal-user session. No elevation or redownload attempted.') from exc
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def fingerprint(path):
+    path = Path(path)
+    digest = hashlib.sha256()
+    size = 0
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+            size += len(block)
+    if not size:
+        raise ValueError(f'Empty artifact: {path}')
+    return {'size': size, 'sha256': digest.hexdigest()}
+
+
+def check_directory(directory):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryFile(dir=directory) as stream:
+            stream.write(b'access-check')
+            stream.flush()
+            stream.seek(0)
+            if stream.read() != b'access-check':
+                raise IOError('Readback mismatch')
+    except OSError as exc:
+        raise PermissionError(f'preflight directory read/write: {directory}: {exc}') from exc
+
+
+def probe_media(path, kind='video'):
+    fingerprint(path)
+    result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format',
+                             '-of', 'json', str(path)], capture_output=True, text=True,
+                            encoding='utf-8', errors='replace', timeout=30)
+    try:
+        data = json.loads(result.stdout)
+        if result.returncode or not any(s.get('codec_type') == kind for s in data['streams']) or float(data['format']['duration']) <= 0:
+            raise ValueError('missing stream or duration')
+    except (ValueError, KeyError) as exc:
+        raise ValueError(f'probe {kind}: {path}: {result.stderr or exc}') from exc
+    return data
+
+
+def save_json(data, target):
+    target = Path(target)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        staged = Path(tmp) / 'state.json'
+        staged.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        publish(staged, target, overwrite=True)
 
 
 def reject_existing(paths, overwrite=False):

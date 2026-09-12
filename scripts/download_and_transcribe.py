@@ -17,7 +17,9 @@ import sys
 import tempfile
 from contextlib import redirect_stdout, redirect_stderr
 from urllib.parse import urlsplit
-from runtime_utils import Redactor, RedactedWriter, run_logged, publish, reject_existing
+from runtime_utils import Redactor, RedactedWriter, run_logged, publish, reject_existing, check_directory, probe_media, fingerprint, save_json
+from stage_state import State
+from srt_utils import validate_srt, parse_srt_file, write_srt
 from pathlib import Path
 
 # Fix Windows console encoding so ✓/✗/⚠/→/— don't crash on GBK terminals.
@@ -221,6 +223,7 @@ def download_video(url, out_dir, quality='best', proxy=None, *, overwrite=False,
                    js_runtime=None, js_runtime_path=None):
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    check_directory(out_dir)
     target = out_dir / 'video.mp4'
     reject_existing([target], overwrite)
     redact = Redactor(proxy, cookies, cookies_from_browser, extractor_args)
@@ -240,7 +243,9 @@ def download_video(url, out_dir, quality='best', proxy=None, *, overwrite=False,
             raise RuntimeError('yt-dlp finished without producing a nonempty video.mp4')
         info_path = staging / 'video.info.json'
         info = json.loads(info_path.read_text(encoding='utf-8'))
+        probe_media(video)
         publish(video, target, overwrite)
+        probe_media(target)
         # Never publish raw info JSON: it may contain signed media URLs/tokens.
         return target, redact(info.get('title', 'Unknown')), str(info.get('duration', 0))
 
@@ -356,7 +361,7 @@ def transcribe(
     lang_code = language if language != 'auto' else (info.language or 'unknown')
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,30}', lang_code):
         raise ValueError('Invalid source language code')
-    srt_path = out_dir / f'{lang_code}.srt'
+    srt_path = out_dir / ('zh.source.srt' if lang_code == 'zh' else f'{lang_code}.srt')
 
     # Build SRT
     import srt_utils
@@ -380,6 +385,121 @@ def transcribe(
 
 
 # ── main ───────────────────────────────────────────────────────────
+
+
+def platform_subtitles(args, staging, proxy, redact):
+    """Fetch a selected language track without downloading media again."""
+    if args.language == 'auto':
+        return None  # No safe track selection until actual language is known.
+    cmd = build_download_command(args.url, staging, args.quality, proxy,
+                                 args.cookies, args.cookies_from_browser,
+                                 args.extractor_args, args.js_runtime, args.js_runtime_path)
+    cmd[-2:-2] = ['--skip-download', '--write-subs', '--write-auto-subs',
+                  '--sub-langs', args.language, '--sub-format', 'srt/vtt/best',
+                  '--convert-subs', 'srt']
+    run_logged(cmd, redact=redact)
+    candidate = staging / f'video.{args.language}.srt'
+    if not candidate.exists():
+        return None
+    # Preserve the converted platform source verbatim; never silently drop blocks.
+    target = staging / ('zh.source.srt' if args.language == 'zh' else f'{args.language}.srt')
+    shutil.copyfile(candidate, target)
+    try:
+        validate_srt(target)
+    except ValueError as exc:
+        print(f'Platform subtitles unusable ({exc}); using speech recognition.', file=sys.stderr)
+        return None
+    return target
+
+
+def run_pipeline(args, out_dir, proxy, redact, set_stage):
+    check_directory(out_dir)
+    if not (out_dir / 'stages.json').exists():
+        reject_existing([out_dir / 'metadata.json', out_dir / 'video.mp4',
+                         out_dir / 'audio.wav', *out_dir.glob('*.srt')], args.overwrite)
+    state = State(out_dir, {'url': args.url, 'quality': args.quality}, args.overwrite)
+    set_stage('download')
+    video = state.reuse('download', {}, probe_media)
+    if video is None:
+        video, title, duration = download_video(
+            args.url, out_dir, args.quality, proxy, overwrite=args.overwrite,
+            cookies=args.cookies, cookies_from_browser=args.cookies_from_browser,
+            extractor_args=args.extractor_args, js_runtime=args.js_runtime,
+            js_runtime_path=args.js_runtime_path)
+        probe_media(video)
+        state.complete('download', video, {}, title=title, duration=duration)
+    record = state.data['stages']['download']
+    if not (out_dir / 'metadata.json').exists() or args.overwrite:
+        save_json({'status': 'video_ready', 'url': args.url, 'title': record['title'],
+                   'duration': record['duration'], 'files': {'video': str(video)},
+                   'access_verified': 'current process only; cross-session unverified'},
+                  out_dir / 'metadata.json')
+    base = {'video': fingerprint(video), 'language': args.language}
+    params = {**base, 'model': args.model, 'device': args.device,
+              'source_srt': fingerprint(args.source_srt) if args.source_srt else None,
+              'origin': args.subtitle_origin, 'platform': not args.no_platform_subtitles}
+    set_stage('source_subtitles')
+    source = state.reuse('source_subtitles', params, validate_srt)
+    audio = None
+    if source is None:
+        if args.language != 'auto':
+            reject_existing([out_dir / ('zh.source.srt' if args.language == 'zh' else f'{args.language}.srt')], args.overwrite)
+        with tempfile.TemporaryDirectory(prefix='.source-', dir=out_dir) as tmp:
+            staging = Path(tmp)
+            origin = None
+            if args.source_srt:
+                if args.language == 'auto':
+                    raise ValueError('--source-srt requires the actual --language code')
+                source = staging / ('zh.source.srt' if args.language == 'zh' else f'{args.language}.srt')
+                validate_srt(args.source_srt)
+                shutil.copyfile(args.source_srt, source)
+                origin = args.subtitle_origin
+            elif not args.no_platform_subtitles:
+                source = platform_subtitles(args, staging, proxy, redact)
+                if source:
+                    origin = 'platform (manual or automatic caption track)'
+            if source is None:
+                set_stage('extract_audio')
+                audio_params = {'video': fingerprint(video), 'rate': 16000, 'channels': 1}
+                audio = state.reuse('extract_audio', audio_params, lambda p: probe_media(p, 'audio'))
+                if audio is None:
+                    reject_existing([out_dir / 'audio.wav'], args.overwrite)
+                    extracted = extract_audio(video, staging)
+                    probe_media(extracted, 'audio')
+                    audio = out_dir / 'audio.wav'
+                    publish(extracted, audio, args.overwrite)
+                    probe_media(audio, 'audio')
+                    state.complete('extract_audio', audio, audio_params)
+                set_stage('transcribe')
+                logs = RedactedWriter(sys.stderr, redact)
+                try:
+                    with redirect_stdout(logs), redirect_stderr(logs):
+                        source, _ = transcribe(audio, staging, args.model, args.language, args.device)
+                finally:
+                    logs.finish()
+                origin = 'speech_recognition (faster-whisper)'
+            validate_srt(source)
+            target = out_dir / source.name
+            publish(source, target, args.overwrite)
+            source = target
+            validate_srt(source)
+            if origin.startswith('speech_recognition'):
+                state.complete('transcribe', source, params)
+            state.complete('source_subtitles', source, params, origin=origin)
+    set_stage('handoff_source')
+    files = {'video': str(video), 'srt_source': str(source), 'metadata': str(out_dir / 'metadata.json')}
+    audio_record = state.data['stages'].get('extract_audio')
+    if audio_record and audio_record['params']['video'] == fingerprint(video):
+        audio = state.reuse('extract_audio', audio_record['params'], lambda p: probe_media(p, 'audio'))
+        files['audio'] = str(audio)
+    summary = {'status': 'ok', 'stage': 'source_ready', 'url': args.url,
+               'title': record['title'], 'duration': record['duration'],
+               'detected_language': source.stem.removesuffix('.source'), 'model': args.model,
+               'subtitle_origin': state.data['stages']['source_subtitles']['origin'],
+               'access_verified': 'current process only; ordinary-user/cross-session access unverified',
+               'files': files, 'output_dir': str(out_dir)}
+    save_json(summary, out_dir / 'metadata.json')
+    return summary
 
 def main():
     ap = argparse.ArgumentParser(
@@ -408,6 +528,9 @@ def main():
     ap.add_argument('--js-runtime', choices=['deno', 'node', 'quickjs', 'bun'])
     ap.add_argument('--js-runtime-path', help='Runtime executable or directory')
     ap.add_argument('--overwrite', action='store_true', help='Replace generated artifacts only after successful processing')
+    ap.add_argument('--source-srt', type=Path, help='Existing usable subtitle; skips platform fetch and ASR')
+    ap.add_argument('--subtitle-origin', choices=['platform', 'speech_recognition', 'user_supplied'], default='user_supplied')
+    ap.add_argument('--no-platform-subtitles', action='store_true', help='Explicitly use ASR when no local source SRT is supplied')
     args = ap.parse_args()
     stage = 'setup'
     proxy = args.proxy or detect_system_proxy()
@@ -428,44 +551,16 @@ def main():
             raise ValueError('The provided cookie file does not exist')
         out_dir = Path(args.output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
-        existing = [out_dir / name for name in ('video.mp4', 'audio.wav', 'metadata.json')]
-        existing += list(out_dir.glob('*.srt')) if args.language == 'auto' else [out_dir / f'{args.language}.srt']
-        reject_existing(existing, args.overwrite)
         set_proxy_env(proxy)
-        with tempfile.TemporaryDirectory(prefix='.pipeline-', dir=out_dir) as tmp:
-            staging = Path(tmp)
-            stage = 'download'
-            video_path, title, duration = download_video(
-                args.url, staging, args.quality, proxy, cookies=args.cookies,
-                cookies_from_browser=args.cookies_from_browser, extractor_args=args.extractor_args,
-                js_runtime=args.js_runtime, js_runtime_path=args.js_runtime_path)
-            stage = 'extract_audio'
-            audio_path = extract_audio(video_path, staging)
-            stage = 'transcribe'
-            # Third-party Python progress must not corrupt the final JSON.
-            logs = RedactedWriter(sys.stderr, redact)
-            try:
-                with redirect_stdout(logs), redirect_stderr(logs):
-                    srt_path, language = transcribe(audio_path, staging, args.model, args.language, args.device)
-            finally:
-                logs.finish()
-            stage = 'publish'
-            files = {'video': str(out_dir / video_path.name), 'audio': str(out_dir / audio_path.name),
-                     'srt_source': str(out_dir / srt_path.name), 'metadata': str(out_dir / 'metadata.json')}
-            summary = {'status': 'ok', 'url': args.url, 'title': title, 'duration': duration,
-                       'detected_language': language, 'model': args.model,
-                       'files': files, 'output_dir': str(out_dir)}
-            metadata = staging / 'metadata.json'
-            metadata.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
-            artifacts = [video_path, audio_path, srt_path, metadata]
-            reject_existing([out_dir / p.name for p in artifacts], args.overwrite)
-            for path in artifacts:
-                publish(path, out_dir / path.name, args.overwrite)
+        def set_stage(value):
+            nonlocal stage
+            stage = value
+        summary = run_pipeline(args, out_dir, proxy, redact, set_stage)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
         message = redact(str(exc))
-        suggestions = classify_download_error(message) if stage == 'download' else ['Correct the reported issue and retry. Existing outputs require --overwrite.']
+        suggestions = (['Inspect the named file and parent permissions with icacls; test read access from the intended ordinary-user session. No elevation, ACL reset or automatic redownload.'] if isinstance(exc, PermissionError) else classify_download_error(message) if stage == 'download' else ['Retry with the same source and parameters to reuse verified stages. Changed or untracked outputs require a new directory or explicit --overwrite.'])
         print(json.dumps({'status': 'error', 'stage': stage, 'message': message,
                           'suggestions': suggestions}, ensure_ascii=False))
         return 1

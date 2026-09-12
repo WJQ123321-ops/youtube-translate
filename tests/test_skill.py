@@ -114,7 +114,7 @@ class DownloadTests(unittest.TestCase):
             staging = Path(cmd[cmd.index('-o') + 1]).parent
             (staging / 'video.mp4').write_bytes(b'new')
             (staging / 'video.info.json').write_text(json.dumps({'title': 'Fresh', 'duration': 4, 'url': 'signed-secret'}), encoding='utf-8')
-        with tempfile.TemporaryDirectory() as tmp, patch.object(download, '_check_tool', return_value='fake'), patch.object(download, 'run_logged', side_effect=fake_run):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(download, '_check_tool', return_value='fake'), patch.object(download, 'run_logged', side_effect=fake_run), patch.object(download, 'probe_media'):
             video, title, duration = download.download_video('https://youtu.be/test', Path(tmp))
             self.assertEqual(video.read_bytes(), b'new')
             self.assertEqual((title, duration), ('Fresh', '4'))
@@ -207,9 +207,9 @@ class DownloadTests(unittest.TestCase):
             return audio
         def fake_transcribe(audio, directory, *args):
             p = directory / 'en.srt'
-            p.write_text('subtitle', encoding='utf-8')
+            srt.write_srt([srt.Segment(1, 0, 2, 'Hello')], p)
             return p, 'en'
-        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, 'argv', ['download', 'https://youtu.be/test', tmp]), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'extract_audio', side_effect=fake_audio), patch.object(download, 'transcribe', side_effect=fake_transcribe):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, 'argv', ['download', 'https://youtu.be/test', tmp]), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'extract_audio', side_effect=fake_audio), patch.object(download, 'transcribe', side_effect=fake_transcribe), patch.object(download, 'probe_media'), patch.object(download, 'platform_subtitles', return_value=None):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertEqual(download.main(), 0)
@@ -247,7 +247,7 @@ class FfmpegTests(unittest.TestCase):
         cls.bi = cls.root / "双语' ,;.srt"
         srt.write_srt([srt.Segment(1, 0, 2, 'English subtitle')], cls.en)
         srt.write_srt([srt.Segment(1, 0, 2, '中文字幕')], cls.zh)
-        srt.create_bilingual_srt(cls.en, cls.zh, cls.bi, strict=True)
+        srt.create_bilingual_srt(cls.zh, cls.en, cls.bi, strict=True)
 
     @classmethod
     def tearDownClass(cls):

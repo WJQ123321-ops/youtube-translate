@@ -1,4 +1,4 @@
 interface:
   display_name: "YouTube 视频翻译"
-  short_description: "下载、转写并翻译 YouTube 视频，生成中英双语字幕视频"
-  default_prompt: "使用 $youtube-translate 翻译这个 YouTube 视频并生成中英双语字幕视频。"
+  short_description: "翻译 YouTube 视频，交付中上英下双语字幕及外部校对指令"
+  default_prompt: "使用 $youtube-translate 翻译这个 YouTube 视频，交付中文在上的中英双语字幕和外部校对指令，完成后停止；仅在我明确要求后继续烧录。"

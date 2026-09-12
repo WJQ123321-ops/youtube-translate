@@ -5,14 +5,14 @@ Supports three modes:
   1. Single-language:  burn_subtitles.py video.mp4 zh.srt
   2. Bilingual (one SRT, two lines per entry):
                        burn_subtitles.py video.mp4 bilingual.srt --bilingual
-  3. Dual-layer (two separate SRTs, English on top / Chinese below):
+  3. Dual-layer (two separate SRTs, Chinese on top / source below):
                        burn_subtitles.py video.mp4 --dual en.srt zh.srt
 
 Features:
   - Auto-detects CJK fonts (Microsoft YaHei / PingFang SC / Noto Sans CJK)
   - Auto-scales font size & margins to video resolution (via ffprobe)
   - Clean outline+shadow look by default (--style box for opaque boxes)
-  - Dual-layer: English ~72% size in light grey above the white Chinese line
+  - Dual-layer: Source ~72% size in light grey below the white Chinese lines
 
 Usage:
   python burn_subtitles.py <video.mp4> <subtitles.srt> [output.mp4] [options]
@@ -23,7 +23,7 @@ Options:
   --position POS      bottom | top | center  (default: bottom)
   --margin-v N        vertical margin in pixels (auto-scaled if omitted)
   --bilingual         optimise styling for bilingual SRT (two-line entries)
-  --dual EN ZH        dual-layer: burn English SRT on top, Chinese SRT below
+  --dual EN ZH        dual-layer: burn Chinese above source (arguments: SOURCE ZH)
   --crf N             x264 CRF value (default: 23)
   --preset P          x264 preset (default: medium)
   --encoder NAME      auto | libx264 | nvenc  (default: auto — h264_nvenc
@@ -42,7 +42,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from runtime_utils import run_logged, publish, reject_existing
+from runtime_utils import run_logged, publish, reject_existing, probe_media
+from srt_utils import validate_srt, validate_pair, Segment, write_srt
 from pathlib import Path
 
 # Fix Windows console encoding so ✓/✗/⚠/→/— don't crash on GBK terminals.
@@ -120,7 +121,7 @@ def scale_params(height: int, bilingual: bool, dual: bool) -> tuple[int, int]:
     touch smaller than the old boxed defaults.
     """
     if bilingual or dual:
-        # Two lines: smaller font, low bottom margin (EN stacks above ZH)
+        # Two lines: smaller font, low bottom margin (ZH stacks above source)
         base_font = 18
         base_margin = 28
     else:
@@ -259,79 +260,15 @@ def _build_single_filter(
     return f"subtitles=filename={escaped}:force_style={_escape_filter_value(style)}"
 
 
-def _build_dual_filter(
-    en_srt_path: Path,
-    zh_srt_path: Path,
-    font_size: int,
-    font_name: str,
-    margin_v: int,
-    position: str = 'bottom',
-    border_style: int = 1,
-) -> str:
-    """Build a dual-layer filter: English (smaller, lighter) + Chinese (larger, white).
+def _build_dual_filter(layout_path, font_size, font_name, margin_v,
+                       position='bottom', border_style=1):
+    """One libass block stacks all Chinese lines above all source lines.
 
-    Default look (border_style=1) is classic fansub style: white text with a
-    black outline and a soft shadow, no opaque boxes — much lighter on the
-    eyes than boxed text. border_style=3 restores the old semi-transparent
-    box look.
-
-    position controls where the pair sits:
-      - bottom: Chinese at bottom margin, English above it
-      - top:    English at top margin, Chinese below it
-      - center: falls back to bottom layout (ASS vertical centering does not
-                support per-line vertical offset predictably)
+    Embedded font tags keep source smaller without independent overlapping layers.
+    Libass handles wrapping and collision within the same event.
     """
-    en_escaped = _escape_srt_path(str(en_srt_path))
-    zh_escaped = _escape_srt_path(str(zh_srt_path))
-    # Tight line gap: EN sits just above the ZH line (~10px clearance at 1080p)
-    line_gap = max(6, int(font_size * 1.15))
-
-    if position == 'top':
-        en_margin = margin_v
-        zh_margin = margin_v + line_gap
-        align_position = 'top'
-    elif position == 'center':
-        # Center alignment (ASS Alignment=5) ignores MarginV for vertical
-        # positioning, so we cannot offset the two lines independently.
-        # Fall back to bottom layout for a predictable two-line stack.
-        zh_margin = margin_v
-        en_margin = margin_v + line_gap
-        align_position = 'bottom'
-    else:  # bottom
-        zh_margin = margin_v
-        en_margin = margin_v + line_gap
-        align_position = 'bottom'
-
-    # English line: ~72% size, soft light grey, thin outline
-    en_style = _build_style(
-        font_size=max(9, int(font_size * 0.72)),
-        font_name=font_name,
-        position=align_position,
-        margin_v=en_margin,
-        primary_colour='&H00E8E8E8',
-        outline=2,
-        shadow=1,
-        border_style=border_style,
-        back_colour='&H90000000',
-    )
-
-    # Chinese line: full size, solid white, stronger outline
-    zh_style = _build_style(
-        font_size=font_size,
-        font_name=font_name,
-        position=align_position,
-        margin_v=zh_margin,
-        primary_colour='&H00FFFFFF',
-        outline=3,
-        shadow=1,
-        border_style=border_style,
-        back_colour='&H80000000',
-    )
-
-    return (
-        f"subtitles=filename={en_escaped}:force_style={_escape_filter_value(en_style)},"
-        f"subtitles=filename={zh_escaped}:force_style={_escape_filter_value(zh_style)}"
-    )
+    return _build_single_filter(layout_path, font_size, font_name, position,
+                                margin_v, True, border_style)
 
 
 # ── encoder selection ──────────────────────────────────────────────
@@ -380,6 +317,10 @@ def burn_subtitles(
     encoder: str = 'auto',
     style: str = 'outline',
     overwrite: bool = False,
+    order: str = 'zh-first',
+    duration: float | None = None,
+    start: float = 0,
+    _layout: Path | None = None,
 ) -> Path:
     """Burn subtitles into video. Returns output path."""
     video_path, output_path = Path(video_path).resolve(), Path(output_path).resolve()
@@ -406,13 +347,22 @@ def burn_subtitles(
             raise ValueError('Output must not replace an input file')
     if font_name and any(c in font_name for c in ',\r\n'):
         raise ValueError('--font must be a single font family without commas or newlines')
+    if order not in ('zh-first', 'source-first'):
+        raise ValueError('Invalid subtitle order')
+    probe_media(video_path)
+    if dual_en:
+        source_entries, chinese_entries = validate_pair(dual_en, dual_zh)
+    else:
+        validate_srt(srt_path)
     reject_existing([output_path], overwrite)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = _check_tool('ffmpeg')
 
     # Auto-detect CJK font if not specified
     if not font_name:
-        font_name = detect_cjk_font() or 'Arial'
+        font_name = detect_cjk_font()
+        if not font_name:
+            raise ValueError('No Chinese font detected; install a CJK font or specify a verified --font')
         print(f"  Font: {font_name} (auto-detected)", file=sys.stderr)
 
     # Auto-scale font size & margin based on video resolution
@@ -430,7 +380,20 @@ def burn_subtitles(
     # Build filter chain
     border_style = 3 if style == 'box' else 1
     if dual:
-        vf = _build_dual_filter(dual_en, dual_zh, font_size, font_name,
+        if _layout is None:
+            with tempfile.TemporaryDirectory(prefix='.layout-', dir=output_path.parent) as tmp:
+                layout = Path(tmp) / 'dual.srt'
+                entries = []
+                for src, zh in zip(source_entries, chinese_entries):
+                    source_text = f'<font size="{max(9, int(font_size * 0.72))}" color="#E8E8E8">{src.text}</font>'
+                    lines = [zh.text, source_text] if order == 'zh-first' else [source_text, zh.text]
+                    entries.append(Segment(src.index, src.start, src.end, '\n'.join(lines)))
+                write_srt(entries, layout)
+                return burn_subtitles(video_path, srt_path, output_path, font_size, font_name,
+                                      position, margin_v, bilingual, dual_en, dual_zh,
+                                      crf, preset, encoder, style, overwrite, order,
+                                      duration, start, layout)
+        vf = _build_dual_filter(_layout, font_size, font_name,
                                 margin_v, position, border_style)
         srt_label = f"{dual_en.name} + {dual_zh.name}"
     else:
@@ -453,20 +416,26 @@ def burn_subtitles(
     else:
         cmd += ['-c:v', codec, '-crf', str(crf), '-preset', 'veryslow' if preset == 'slowest' else preset]
     cmd += ['-c:a', 'copy', '-movflags', '+faststart']
+    if duration is not None:
+        if duration <= 0 or start < 0:
+            raise ValueError('Invalid preview duration/start')
+        cmd += ['-ss', str(start), '-t', str(duration)]
 
     print(f"\nBurning subtitles into video...", file=sys.stderr)
     print(f"  Video:   {video_path.name}", file=sys.stderr)
     print(f"  SRT:     {srt_label}", file=sys.stderr)
     print(f"  Output:  {output_path.name}", file=sys.stderr)
     if dual:
-        print(f"  Mode:    dual-layer (EN top / ZH bottom)", file=sys.stderr)
+        print(f"  Mode:    dual block (order={order})", file=sys.stderr)
     elif bilingual:
         print(f"  Mode:    bilingual (two-line)", file=sys.stderr)
 
     with tempfile.TemporaryDirectory(prefix='.burn-', dir=output_path.parent) as tmp:
         staged = Path(tmp) / ('render' + (output_path.suffix or '.mp4'))
         run_logged(cmd + [str(staged)])
+        probe_media(staged)
         publish(staged, output_path, overwrite)
+        probe_media(output_path)
 
     size_mb = output_path.stat().st_size / 1024 / 1024
     print(f"\n✓ Done! Output: {output_path}  ({size_mb:.1f} MB)", file=sys.stderr)
@@ -493,9 +462,9 @@ def main():
                     help='Vertical margin in pixels (auto-scaled if omitted)')
     ap.add_argument('--bilingual', action='store_true',
                     help='Optimise styling for bilingual SRT (two-line entries)')
-    ap.add_argument('--dual', nargs=2, metavar=('EN_SRT', 'ZH_SRT'),
+    ap.add_argument('--dual', nargs=2, metavar=('SOURCE_SRT', 'ZH_SRT'),
                     default=None,
-                    help='Dual-layer mode: English SRT on top, Chinese SRT below')
+                    help='Dual-layer mode: Chinese above source (arguments: SOURCE ZH)')
     ap.add_argument('--crf', type=int, default=23,
                     help='x264 CRF / NVENC CQ value (default: 23)')
     ap.add_argument('--preset', default='medium',
@@ -509,6 +478,9 @@ def main():
                          "outline + soft shadow, default) or box "
                          "(semi-transparent boxes, old style)")
     ap.add_argument('-o', '--output', help='Explicit output path (required for custom output with --dual)')
+    ap.add_argument('--order', choices=['zh-first', 'source-first'], default='zh-first', help='Dual block order; bilingual uses the supplied SRT order')
+    ap.add_argument('--duration', type=float, help='Render a short preview only')
+    ap.add_argument('--start', type=float, default=0, help='Preview start in seconds')
     ap.add_argument('--overwrite', action='store_true', help='Replace existing output after successful encoding')
     args = ap.parse_args()
     if args.dual and (args.srt or args.legacy_output or args.bilingual):
@@ -527,7 +499,7 @@ def main():
     if args.dual:
         dual_en = Path(args.dual[0]).resolve()
         dual_zh = Path(args.dual[1]).resolve()
-        for p, label in [(dual_en, 'English SRT'), (dual_zh, 'Chinese SRT')]:
+        for p, label in [(dual_en, 'Source SRT'), (dual_zh, 'Chinese SRT')]:
             if not p.exists():
                 raise ValueError(f'{label} not found: {p}')
     else:
@@ -565,6 +537,7 @@ def main():
         encoder=args.encoder,
         style=args.style,
         overwrite=args.overwrite,
+        order=args.order, duration=args.duration, start=args.start,
     )
     print(json.dumps({'status': 'ok', 'output': str(result)}, ensure_ascii=False))
 

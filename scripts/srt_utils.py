@@ -206,6 +206,36 @@ def parse_srt_file(path: str | Path) -> List[Segment]:
     return parse_srt(content)
 
 
+def validate_srt(path):
+    """Strict UTF-8 delivery validator: never silently discard malformed blocks."""
+    content = Path(path).read_text(encoding='utf-8-sig').replace('\r\n', '\n').strip()
+    blocks = re.split(r'\n\s*\n', content)
+    result = []
+    for i, block in enumerate(blocks, 1):
+        lines = block.splitlines()
+        if len(lines) < 3 or lines[0] != str(i) or not re.fullmatch(
+                r'\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}', lines[1]):
+            raise ValueError(f'{path}: malformed/nonsequential SRT entry {i}')
+        parsed = parse_srt(block)
+        if len(parsed) != 1 or not parsed[0].text.strip() or parsed[0].end <= parsed[0].start:
+            raise ValueError(f'{path}: invalid SRT entry {i}')
+        seg = replace(parsed[0], index=i)
+        if result and seg.start < result[-1].end:
+            raise ValueError(f'{path}: overlapping/out-of-order entry {i}; review timing separately')
+        result.append(seg)
+    return result
+
+
+def validate_pair(source, chinese):
+    source, chinese = validate_srt(source), validate_srt(chinese)
+    if len(source) != len(chinese):
+        raise ValueError('Source/Chinese entry counts differ')
+    for a, b in zip(source, chinese):
+        if (a.index, a.start, a.end) != (b.index, b.start, b.end):
+            raise ValueError(f'Source/Chinese timeline differs at entry {a.index}')
+    return source, chinese
+
+
 # ── write ──────────────────────────────────────────────────────────
 
 def format_srt(segments: List[Segment]) -> str:
@@ -299,6 +329,8 @@ def _cli():
     bilingual.add_argument('--strict', action='store_true', help='Fail on unmatched or ambiguous entries')
     bilingual.add_argument('--time-threshold', type=float, default=2.0, help='Maximum difference for BOTH endpoints in seconds (default: 2)')
     bilingual.add_argument('--overwrite', action='store_true')
+    bilingual.add_argument('--order', choices=['zh-first', 'source-first'], default='zh-first',
+                           help='Inputs are SOURCE ZH; default Chinese above source')
     args = ap.parse_args()
     try:
         if args.command == 'parse':
@@ -315,7 +347,8 @@ def _cli():
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='.srt-', dir=output.parent) as tmp:
                 staged = Path(tmp) / 'merged.srt'
-                create_bilingual_srt(args.primary, args.secondary, staged, args.time_threshold, args.strict)
+                first, second = (args.secondary, args.primary) if args.order == 'zh-first' else (args.primary, args.secondary)
+                create_bilingual_srt(first, second, staged, args.time_threshold, args.strict)
                 publish(staged, output, args.overwrite)
             print(json.dumps({'status': 'ok', 'output': str(output)}, ensure_ascii=False))
         return 0

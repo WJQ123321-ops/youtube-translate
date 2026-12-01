@@ -36,6 +36,8 @@ def check_runtime(name, path=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--install', action='store_true', help='Explicitly upgrade pip packages; no models/providers')
+    ap.add_argument('--require-asr', action='store_true',
+                    help='Require faster-whisper only when speech recognition is actually needed')
     ap.add_argument('--js-runtime', choices=['deno', 'node', 'quickjs', 'bun'], default='deno')
     ap.add_argument('--js-runtime-path', help='Runtime executable or directory')
     args = ap.parse_args()
@@ -50,8 +52,11 @@ def main():
         print('EJS: pip install -U "yt-dlp[default]" includes matching challenge scripts; official standalone binaries bundle EJS. Runtime probe checks executability, not version compatibility.', file=sys.stderr)
         print('Deno is recommended for EJS; Node/QuickJS are alternatives. Bun is deprecated. PO Token is separate: explain a provider and obtain user approval before installation.', file=sys.stderr)
         print('Current runtime versions/setup: https://github.com/yt-dlp/yt-dlp/wiki/EJS', file=sys.stderr)
-        print(json.dumps({'status': 'ok' if all(state.values()) else 'error', 'dependencies': state, 'runtime': args.js_runtime}))
-        return 0 if all(state.values()) else 1
+        required = [ok for name, ok in state.items() if name != 'faster-whisper' or args.require_asr]
+        ready = all(required)
+        print(json.dumps({'status': 'ok' if ready else 'error', 'dependencies': state,
+                          'asr_required': args.require_asr, 'runtime': args.js_runtime}))
+        return 0 if ready else 1
     except Exception as exc:
         print(json.dumps({'status': 'error', 'stage': 'dependencies', 'message': Redactor()(exc)}))
         return 1

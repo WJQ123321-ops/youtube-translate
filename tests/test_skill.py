@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import burn_subtitles as burn
 import download_and_transcribe as download
+MOCK_MEDIA = {'streams': [{'codec_type': 'video', 'width': 1920, 'height': 1012, 'codec_name': 'h264'}, {'codec_type': 'audio', 'codec_name': 'aac'}], 'format': {'duration': '2'}}
 import srt_utils as srt
 from runtime_utils import Redactor, RedactedWriter, run_logged, publish
 
@@ -75,7 +76,8 @@ class SrtTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def test_all_help(self):
-        for script in ('download_and_transcribe.py', 'burn_subtitles.py', 'srt_utils.py', 'check_deps.py'):
+        for script in ('download_and_transcribe.py', 'burn_subtitles.py', 'srt_utils.py', 'check_deps.py',
+                       'download_video.py', 'asr_preflight.py', 'media_quality.py'):
             with self.subTest(script=script):
                 self.assertEqual(cli(script, '--help').returncode, 0)
 
@@ -114,7 +116,7 @@ class DownloadTests(unittest.TestCase):
             staging = Path(cmd[cmd.index('-o') + 1]).parent
             (staging / 'video.mp4').write_bytes(b'new')
             (staging / 'video.info.json').write_text(json.dumps({'title': 'Fresh', 'duration': 4, 'url': 'signed-secret'}), encoding='utf-8')
-        with tempfile.TemporaryDirectory() as tmp, patch.object(download, '_check_tool', return_value='fake'), patch.object(download, 'run_logged', side_effect=fake_run), patch.object(download, 'probe_media'):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(download, '_check_tool', return_value='fake'), patch.object(download, 'run_logged', side_effect=fake_run), patch.object(download, 'probe_media', return_value=MOCK_MEDIA):
             video, title, duration = download.download_video('https://youtu.be/test', Path(tmp))
             self.assertEqual(video.read_bytes(), b'new')
             self.assertEqual((title, duration), ('Fresh', '4'))
@@ -209,7 +211,7 @@ class DownloadTests(unittest.TestCase):
             p = directory / 'en.srt'
             srt.write_srt([srt.Segment(1, 0, 2, 'Hello')], p)
             return p, 'en'
-        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, 'argv', ['download', 'https://youtu.be/test', tmp]), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'extract_audio', side_effect=fake_audio), patch.object(download, 'transcribe', side_effect=fake_transcribe), patch.object(download, 'probe_media'), patch.object(download, 'platform_subtitles', return_value=None):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, 'argv', ['download', 'https://youtu.be/test', tmp]), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'extract_audio', side_effect=fake_audio), patch.object(download, 'transcribe', side_effect=fake_transcribe), patch.object(download, 'probe_media', return_value=MOCK_MEDIA), patch.object(download, 'platform_subtitles', return_value=None):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertEqual(download.main(), 0)

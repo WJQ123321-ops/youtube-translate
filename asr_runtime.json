@@ -1,0 +1,12 @@
+{
+  "python_executable": "D:/agentdata/runtimes/faster-whisper/Scripts/python.exe",
+  "model_name": "large-v3-turbo",
+  "model_dir": "D:/agentdata/models/Whisper",
+  "model": "D:/agentdata/models/Whisper/large-v3-turbo",
+  "device": "cuda",
+  "compute_type": "int8_float16",
+  "dll_directories": [
+    "D:/agentdata/runtimes/faster-whisper/cuda/bin",
+    "D:/agentdata/runtimes/faster-whisper/Lib/site-packages/nvidia/cudnn/bin"
+  ]
+}

@@ -15,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import download_and_transcribe as download
+MOCK_MEDIA = {'streams': [{'codec_type': 'video', 'width': 1920, 'height': 1012, 'codec_name': 'h264'}, {'codec_type': 'audio', 'codec_name': 'aac'}], 'format': {'duration': '2'}}
 import review_workflow as review
 import runtime_utils as runtime
 import srt_utils as srt
@@ -106,7 +107,7 @@ class WorkflowTests(unittest.TestCase):
     def test_permission_failure_does_not_trigger_download(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp); p = directory / 'video.mp4'; p.write_bytes(b'mock')
-            state = State(directory, {'url': 'https://youtu.be/one', 'quality': 'best'})
+            state = State(directory, {'url': 'https://youtu.be/one', 'quality': '1080p'})
             state.complete('download', p, {}, title='One', duration='2')
             with patch.object(sys, 'argv', ['download', 'https://youtu.be/one', tmp]), patch('stage_state.fingerprint', side_effect=PermissionError(f'read denied: {p}')), patch.object(download, 'download_video', side_effect=AssertionError('must not redownload')):
                 output = io.StringIO()
@@ -175,7 +176,7 @@ class WorkflowTests(unittest.TestCase):
             p = directory / 'en.srt'
             srt.write_srt([srt.Segment(1, 0, 2, 'Hello')], p)
             return p, 'en'
-        with tempfile.TemporaryDirectory() as tmp, patch.object(download, 'probe_media'), patch.object(download, 'platform_subtitles', return_value=None), patch.object(download, 'download_video', side_effect=fake_download) as dl, patch.object(download, 'extract_audio', side_effect=fake_audio) as audio:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(download, 'probe_media', return_value=MOCK_MEDIA), patch.object(download, 'platform_subtitles', return_value=None), patch.object(download, 'download_video', side_effect=fake_download) as dl, patch.object(download, 'extract_audio', side_effect=fake_audio) as audio:
             argv = ['download', 'https://youtu.be/first', tmp]
             def run():
                 output = io.StringIO()
@@ -217,7 +218,7 @@ class WorkflowTests(unittest.TestCase):
             def fake_download(url, directory, *a, **kw):
                 p = directory / 'video.mp4'; p.write_bytes(b'valid mock')
                 return p, 'Test', '2'
-            with patch.object(sys, 'argv', ['download', 'https://youtu.be/one', str(output), '--source-srt', str(source), '--subtitle-origin', 'platform']), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'probe_media'), patch.object(download, 'extract_audio', side_effect=AssertionError('must skip')), patch.object(download, 'transcribe', side_effect=AssertionError('must skip')), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(sys, 'argv', ['download', 'https://youtu.be/one', str(output), '--source-srt', str(source), '--subtitle-origin', 'platform']), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'probe_media', return_value=MOCK_MEDIA), patch.object(download, 'extract_audio', side_effect=AssertionError('must skip')), patch.object(download, 'transcribe', side_effect=AssertionError('must skip')), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(download.main(), 0)
             metadata = json.loads((output / 'metadata.json').read_text(encoding='utf-8'))
             self.assertEqual(metadata['subtitle_origin'], 'platform')
@@ -235,7 +236,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn('--skip-download', cmd)
                 staging = Path(cmd[cmd.index('-o') + 1]).parent
                 srt.write_srt([srt.Segment(1, 0, 2, 'Platform source')], staging / 'video.en.srt')
-            with patch.object(sys, 'argv', ['download', 'https://youtu.be/one', tmp]), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'probe_media'), patch.object(download, '_check_tool', return_value='mock-yt-dlp'), patch.object(download, 'run_logged', side_effect=platform_command), patch.object(download, 'extract_audio', side_effect=AssertionError('must skip')), patch.object(download, 'transcribe', side_effect=AssertionError('must skip')), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(sys, 'argv', ['download', 'https://youtu.be/one', tmp]), patch.object(download, 'download_video', side_effect=fake_download), patch.object(download, 'probe_media', return_value=MOCK_MEDIA), patch.object(download, '_check_tool', return_value='mock-yt-dlp'), patch.object(download, 'run_logged', side_effect=platform_command), patch.object(download, 'extract_audio', side_effect=AssertionError('must skip')), patch.object(download, 'transcribe', side_effect=AssertionError('must skip')), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(download.main(), 0)
             self.assertEqual(len(commands), 1)
             self.assertEqual(srt.validate_srt(directory / 'en.srt')[0].text, 'Platform source')
@@ -249,7 +250,7 @@ class LocalRenderTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.directory = Path(self.tmp.name)
         self.source, self.zh = pair(self.directory)
         self.video = self.directory / 'video.mp4'
-        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=640x360:d=2:r=12',
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=640x480:d=2:r=12',
                         '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(self.video)], check=True, capture_output=True)
 
@@ -263,7 +264,7 @@ class LocalRenderTests(unittest.TestCase):
             shutil.copyfile(self.video, target)
             runtime.probe_media(target)
             return target, 'Local fixture', '2'
-        args = ['download', 'https://youtu.be/local_fixture', str(out), '--no-platform-subtitles']
+        args = ['download', 'https://youtu.be/local_fixture', str(out), '--no-platform-subtitles', '--quality', '480p']
         with patch.object(sys, 'argv', args), patch.object(download, 'download_video', side_effect=local_download) as dl, patch.object(download, 'transcribe', side_effect=RuntimeError('simulated model failure')):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(download.main(), 1)
@@ -282,7 +283,7 @@ class LocalRenderTests(unittest.TestCase):
 
     def test_reviewed_local_preview_then_full_and_changed_input_rejected(self):
         output = self.directory / 'render'
-        base = [self.source, self.zh, output, '--video', self.video, '--reviewed', '--mode', 'dual', '--encoder', 'libx264']
+        base = [self.source, self.zh, output, '--video', self.video, '--reviewed', '--mode', 'dual', '--encoder', 'libx264', '--quality', '480p']
         denied = cli('review_workflow.py', 'burn', *base)
         self.assertNotEqual(denied.returncode, 0)
         preview = cli('review_workflow.py', 'preview', *base)

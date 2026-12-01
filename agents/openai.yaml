@@ -1,4 +1,4 @@
 interface:
   display_name: "YouTube 视频翻译"
-  short_description: "翻译 YouTube 视频，交付中上英下双语字幕及外部校对指令"
-  default_prompt: "使用 $youtube-translate 翻译这个 YouTube 视频，交付中文在上的中英双语字幕和外部校对指令，完成后停止；仅在我明确要求后继续烧录。"
+  short_description: "本地模型初译 YouTube 字幕，由 Agent 全文校对后交付中上英下双语字幕"
+  default_prompt: "使用 $youtube-translate 以本地 Hy-MT3-7B 模型初译这个 YouTube 视频，由你全文校对修订；只交付中文在上的双语字幕，字幕交付后保留本次任务的原视频及校对材料供后续复核和烧录，成片通过验证并成功发布或我明确结束媒体任务后再清理；仅在我明确要求后继续烧录。"

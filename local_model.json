@@ -1,0 +1,12 @@
+{
+  "model": "hy-mt3-7b-q4-k-m",
+  "model_file": "D:\\agentdata\\models\\Hy-MT3-7B-Q4_K_M\\Hy-MT3-7B-Q4_K_M.gguf",
+  "model_sha256": "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
+  "model_repository": "tencent/Hy-MT3-7B-GGUF",
+  "model_repository_revision": "f7f0f5c2d4be781b49ec2cbb4a37a9588e5f0b41",
+  "server_executable": "D:\\agentdata\\runtimes\\llama.cpp\\b11146-cuda12.4\\llama-server.exe",
+  "state_directory": "D:\\agentdata\\runtimes\\llama.cpp\\state\\hy-mt3-7b-q4-k-m",
+  "base_url": "http://127.0.0.1:18080/v1",
+  "port": 18080,
+  "context_size": 8192
+}

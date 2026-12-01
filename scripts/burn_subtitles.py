@@ -213,7 +213,8 @@ def _build_style(
     bold: int = 0,
 ) -> str:
     """Build the force_style string for ffmpeg's subtitles filter."""
-    alignment_map = {'bottom': 2, 'top': 8, 'center': 5}
+    # libass force_style parses Alignment using legacy SSA values.
+    alignment_map = {'bottom': 2, 'top': 6, 'center': 10}
     alignment = alignment_map.get(position, 2)
 
     parts = [
@@ -321,6 +322,7 @@ def burn_subtitles(
     duration: float | None = None,
     start: float = 0,
     _layout: Path | None = None,
+    cover_bottom: int = 0,
 ) -> Path:
     """Burn subtitles into video. Returns output path."""
     video_path, output_path = Path(video_path).resolve(), Path(output_path).resolve()
@@ -377,6 +379,9 @@ def burn_subtitles(
     print(f"  Video height: {height}px → font-size={font_size}, margin-v={margin_v}",
           file=sys.stderr)
 
+    if not 0 <= cover_bottom < height:
+        raise ValueError("--cover-bottom must be >= 0 and less than video height")
+
     # Build filter chain
     border_style = 3 if style == 'box' else 1
     if dual:
@@ -392,7 +397,7 @@ def burn_subtitles(
                 return burn_subtitles(video_path, srt_path, output_path, font_size, font_name,
                                       position, margin_v, bilingual, dual_en, dual_zh,
                                       crf, preset, encoder, style, overwrite, order,
-                                      duration, start, layout)
+                                      duration, start, layout, cover_bottom=cover_bottom)
         vf = _build_dual_filter(_layout, font_size, font_name,
                                 margin_v, position, border_style)
         srt_label = f"{dual_en.name} + {dual_zh.name}"
@@ -402,6 +407,9 @@ def burn_subtitles(
         vf = _build_single_filter(srt_path, font_size, font_name,
                                   position, margin_v, bilingual, border_style)
         srt_label = srt_path.name
+
+    if cover_bottom:
+        vf = f"drawbox=x=0:y=ih-{cover_bottom}:w=iw:h={cover_bottom}:color=black:t=fill," + vf
 
     codec, enc_label = _select_encoder(ffmpeg, encoder)
     print(f"  Encoder: {enc_label}", file=sys.stderr)

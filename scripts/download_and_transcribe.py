@@ -15,12 +15,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 from contextlib import redirect_stdout, redirect_stderr
 from urllib.parse import urlsplit
 from runtime_utils import Redactor, RedactedWriter, run_logged, publish, reject_existing, check_directory, probe_media, fingerprint, save_json
 from stage_state import State
 from srt_utils import validate_srt, parse_srt_file, write_srt
 from pathlib import Path
+from media_quality import media_details, require_quality
+from asr_preflight import load_asr_config
 
 # Fix Windows console encoding so ✓/✗/⚠/→/— don't crash on GBK terminals.
 if hasattr(sys.stdout, "reconfigure"):
@@ -218,7 +221,7 @@ def classify_download_error(message):
     return suggestions or ['Check the retained yt-dlp diagnostic and network access; update with pip install -U "yt-dlp[default]". No automatic authentication or unbounded retry is performed.']
 
 
-def download_video(url, out_dir, quality='best', proxy=None, *, overwrite=False,
+def download_video(url, out_dir, quality='1080p', proxy=None, *, overwrite=False,
                    cookies=None, cookies_from_browser=None, extractor_args=None,
                    js_runtime=None, js_runtime_path=None):
     out_dir = Path(out_dir).resolve()
@@ -243,7 +246,7 @@ def download_video(url, out_dir, quality='best', proxy=None, *, overwrite=False,
             raise RuntimeError('yt-dlp finished without producing a nonempty video.mp4')
         info_path = staging / 'video.info.json'
         info = json.loads(info_path.read_text(encoding='utf-8'))
-        probe_media(video)
+        require_quality(media_details(probe_media(video)), quality)
         publish(video, target, overwrite)
         probe_media(target)
         # Never publish raw info JSON: it may contain signed media URLs/tokens.
@@ -309,40 +312,42 @@ def _warmup_cuda(model) -> None:
 def transcribe(
     audio_path: Path,
     out_dir: Path,
-    model_size: str = 'base',
+    model_size: str = 'large-v3-turbo',
     language: str = 'en',
-    device: str = 'auto',
+    device: str = 'cuda',
+    model_dir: str | None = None,
 ) -> tuple[Path, str]:
     """Transcribe audio with faster-whisper, output SRT named <lang>.srt."""
     _check_python_pkg('faster_whisper', 'faster-whisper')
     from faster_whisper import WhisperModel
+    import numpy as np
+    runtime_config = load_asr_config()
+    if model_size == runtime_config['model_name']:
+        model_size = runtime_config['model']
+
+    # The extractor produces mono 16 kHz PCM WAV. Reading it directly avoids
+    # coupling transcription to PyAV's changing open() API.
+    with wave.open(str(audio_path), 'rb') as stream:
+        if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (16000, 1, 2):
+            raise ValueError('ASR input must be mono 16 kHz signed 16-bit PCM WAV')
+        samples = np.frombuffer(stream.readframes(stream.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+
+    if device != 'cpu':
+        from asr_preflight import inspect_gpu
+        inspect_gpu('cuda')  # Fail before downloading weights when CUDA libraries are unavailable.
 
     print(f"\n[3/3] Transcribing (model={model_size}, lang={language}, device={device})...", file=sys.stderr)
     print(f"  (first run downloads the model — this may take a moment)", file=sys.stderr)
 
-    # If auto, try CUDA first and fall back to CPU only for CUDA init errors
-    if device == 'auto':
-        try:
-            compute_type = 'default'
-            model = WhisperModel(model_size, device='cuda', compute_type=compute_type)
-            _warmup_cuda(model)
-            device = 'cuda'
-            print(f"  Using CUDA GPU", file=sys.stderr)
-        except Exception as e:
-            if _is_cuda_init_error(e):
-                print("  CUDA unavailable; falling back to CPU", file=sys.stderr)
-                device = 'cpu'
-                compute_type = 'int8'
-                model = WhisperModel(model_size, device='cpu', compute_type=compute_type)
-            else:
-                # Not a CUDA init error (wrong model name, download failure, etc.)
-                raise
-    else:
-        compute_type = 'int8' if device == 'cpu' else 'default'
-        model = WhisperModel(model_size, device=device, compute_type=compute_type)
+    # A CUDA failure stops this stage. CPU and smaller models are explicit choices.
+    device = 'cpu' if device == 'cpu' else 'cuda'
+    compute_type = 'int8' if device == 'cpu' else runtime_config['compute_type']
+    model = WhisperModel(model_size, device=device, compute_type=compute_type, download_root=model_dir)
+    if device == 'cuda':
+        _warmup_cuda(model)
 
     segments_gen, info = model.transcribe(
-        str(audio_path),
+        samples,
         language=language if language != 'auto' else None,
         beam_size=5,
         vad_filter=True,
@@ -426,16 +431,18 @@ def run_pipeline(args, out_dir, proxy, redact, set_stage):
             cookies=args.cookies, cookies_from_browser=args.cookies_from_browser,
             extractor_args=args.extractor_args, js_runtime=args.js_runtime,
             js_runtime_path=args.js_runtime_path)
-        probe_media(video)
+        require_quality(media_details(probe_media(video)), args.quality)
         state.complete('download', video, {}, title=title, duration=duration)
+    video_quality = require_quality(media_details(probe_media(video)), args.quality)
     record = state.data['stages']['download']
     if not (out_dir / 'metadata.json').exists() or args.overwrite:
         save_json({'status': 'video_ready', 'url': args.url, 'title': record['title'],
-                   'duration': record['duration'], 'files': {'video': str(video)},
+                   'duration': record['duration'], 'video_quality': video_quality,
+                   'requested_quality': args.quality, 'files': {'video': str(video)},
                    'access_verified': 'current process only; cross-session unverified'},
                   out_dir / 'metadata.json')
     base = {'video': fingerprint(video), 'language': args.language}
-    params = {**base, 'model': args.model, 'device': args.device,
+    params = {**base, 'model': args.model, 'device': args.device, 'model_dir': args.model_dir,
               'source_srt': fingerprint(args.source_srt) if args.source_srt else None,
               'origin': args.subtitle_origin, 'platform': not args.no_platform_subtitles}
     set_stage('source_subtitles')
@@ -474,7 +481,7 @@ def run_pipeline(args, out_dir, proxy, redact, set_stage):
                 logs = RedactedWriter(sys.stderr, redact)
                 try:
                     with redirect_stdout(logs), redirect_stderr(logs):
-                        source, _ = transcribe(audio, staging, args.model, args.language, args.device)
+                        source, _ = transcribe(audio, staging, args.model, args.language, args.device, args.model_dir)
                 finally:
                     logs.finish()
                 origin = 'speech_recognition (faster-whisper)'
@@ -494,6 +501,7 @@ def run_pipeline(args, out_dir, proxy, redact, set_stage):
         files['audio'] = str(audio)
     summary = {'status': 'ok', 'stage': 'source_ready', 'url': args.url,
                'title': record['title'], 'duration': record['duration'],
+               'requested_quality': args.quality, 'video_quality': video_quality,
                'detected_language': source.stem.removesuffix('.source'), 'model': args.model,
                'subtitle_origin': state.data['stages']['source_subtitles']['origin'],
                'access_verified': 'current process only; ordinary-user/cross-session access unverified',
@@ -502,21 +510,24 @@ def run_pipeline(args, out_dir, proxy, redact, set_stage):
     return summary
 
 def main():
+    asr_config = load_asr_config()
     ap = argparse.ArgumentParser(
         description='Download YouTube video → extract audio → transcribe to SRT',
     )
     ap.add_argument('url', help='YouTube video URL')
     ap.add_argument('output_dir', nargs='?', default='outputs/youtube-translate',
                     help='Output directory (default: ./outputs/youtube-translate)')
-    ap.add_argument('--model', default='base',
-                    help='Whisper model size (default: base)')
+    ap.add_argument('--model', default=asr_config['model'],
+                    help='Whisper model (default: large-v3-turbo; smaller models only when explicitly selected)')
+    ap.add_argument('--model-dir', default=asr_config['model_dir'],
+                    help='Shared model cache (not a disposable task directory)')
     ap.add_argument('--language', default='en',
                     help='Source language code (default: en)')
-    ap.add_argument('--device', default='auto', choices=['cpu', 'cuda', 'auto'],
-                    help='cpu | cuda | auto (default: auto)')
-    ap.add_argument('--quality', default='best',
+    ap.add_argument('--device', default=asr_config['device'], choices=['cpu', 'cuda', 'auto'],
+                    help='cpu | cuda | auto (default: cuda; GPU errors stop, CPU is an explicit choice)')
+    ap.add_argument('--quality', default='1080p',
                     choices=['best', '1080p', '720p', '480p'],
-                    help='best | 1080p | 720p | 480p (default: best)')
+                    help='best | 1080p | 720p | 480p (default: 1080p; actual resolution is checked)')
     ap.add_argument('--proxy', default=None,
                     help='HTTP/SOCKS proxy URL (auto-detected from system if omitted)')
     ap.add_argument('--deno-path', default=None,
